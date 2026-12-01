@@ -1,0 +1,161 @@
+using System;
+using System.Collections.Generic;
+using System.Net;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace ContextViewer.Identity
+{
+    internal static class ViewportText
+    {
+        internal const int MinimumLength = 20;
+        internal const int AnchorLength = 5;
+        internal const int AnchorStride = 16;
+        internal const int MinimumUnmarkedSliceLength = 35;
+        internal const int MaxFragmentLength = 4096;
+        internal const string ExactPrefix = "viewport/exact/";
+        internal const string WindowPrefix = "viewport/anchor/";
+
+        private static readonly Regex Prefix = new Regex(@"^(?:#{1,6}\s+|>\s*|[-+*•]\s+|\d+[.)]\s+)", RegexOptions.CultureInvariant);
+        private static readonly Regex Link = new Regex(@"!?\[([^\[\]\r\n]+)\]\(<?(?:https?://|mailto:)[^\r\n()]+>?\)", RegexOptions.CultureInvariant);
+        private static readonly Regex Emphasis = new Regex(@"(\*{1,3}|_{1,3}|~{2})(?=\S)(.+?)(?<=\S)\1", RegexOptions.CultureInvariant);
+        private static readonly Regex Escapes = new Regex(@"\\([\p{P}\p{S}])", RegexOptions.CultureInvariant);
+        private static readonly Regex Rule = new Regex(@"^(?:[-:*_\s|])+$", RegexOptions.CultureInvariant);
+        private static readonly HashSet<string> UiLabels = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+            "copy", "copy response", "copy reply", "copy code", "read aloud", "read response aloud", "thumbs up", "thumbs down",
+            "show more", "show less", "view details", "worked for", "new thread", "open in editor", "scroll to bottom",
+            "message codex", "send message", "stop generating", "chat with codex", "start a new thread", "show previous messages",
+            "复制", "复制回复", "复制代码", "朗读", "朗读回复", "点赞", "点踩", "显示更多", "展开显示", "滚动到底部", "和 Codex 一起工作",
+            "複製", "複製回覆", "複製程式碼", "朗讀", "顯示更多", "捲動到底部", "開始新對話"
+        };
+
+        internal static string Project(string text, Action<int, int> lineSpan = null)
+        {
+            var result = new StringBuilder();
+            foreach (var source in text.Split(new[] { '\r', '\n', '\u2028', '\u2029' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                // Treat a delimiter that's visibly literal as another rendering
+                // collision with its styled form, even for a short exact line.
+                var line = Escapes.Replace(WebUtility.HtmlDecode(source), "$1").Trim();
+                if (line.Length == 0 || line.StartsWith("```", StringComparison.Ordinal) ||
+                    line.StartsWith("~~~", StringComparison.Ordinal) || Rule.IsMatch(line)) continue;
+                while (Prefix.IsMatch(line)) line = Prefix.Replace(line, "", 1).TrimStart();
+                line = Link.Replace(line, "$1");
+                line = Emphasis.Replace(line, "$2");
+                line = line.Replace("`", "").Replace('|', ' ');
+                var start = result.Length;
+                if (start != 0) result.Append(' ');
+                var body = result.Length;
+                var pendingSpace = false;
+                foreach (var character in line)
+                {
+                    if (Char.IsWhiteSpace(character) || character == '\ufffc')
+                    {
+                        pendingSpace = result.Length > body;
+                        continue;
+                    }
+                    if (pendingSpace) result.Append(' ');
+                    result.Append(character);
+                    pendingSpace = false;
+                }
+                if (result.Length == body) result.Length = start;
+                else if (lineSpan != null) lineSpan(body, result.Length - body);
+            }
+            return result.ToString();
+        }
+
+        internal static bool IsEvidence(string text)
+        {
+            if (text.Length < MinimumLength || text.Length > MaxFragmentLength || UiLabels.Contains(text)) return false;
+            int letters = 0;
+            var distinct = new HashSet<char>();
+            foreach (var character in text)
+            {
+                if (!Char.IsLetterOrDigit(character)) continue;
+                letters++;
+                distinct.Add(character);
+            }
+            return letters >= 14 && distinct.Count >= 7;
+        }
+    }
+
+    // Position anchors only propose possible intervals. Each accepted interval is
+    // checked over every UTF-16 code unit against private, positional fingerprints.
+    internal sealed class ViewportTextProof
+    {
+        private const int Units = 8;
+        private const int SaltBytes = 16;
+        private static readonly byte[] Salt = NewSalt();
+
+        internal struct Fingerprint
+        {
+            public ulong Low;
+            public ulong High;
+        }
+
+        private readonly Fingerprint[] windows;
+        internal int Length { get; private set; }
+
+        internal ViewportTextProof(HashAlgorithm hash, string text)
+        {
+            Length = text.Length;
+            var buffer = NewBuffer();
+            windows = new Fingerprint[Length - Units + 1];
+            for (int offset = 0; offset < windows.Length; offset++)
+                windows[offset] = Compute(hash, buffer, text, offset);
+        }
+
+        internal static Fingerprint[] BuildChecks(HashAlgorithm hash, string text)
+        {
+            var buffer = NewBuffer();
+            var checks = new Fingerprint[(text.Length + Units - 1) / Units];
+            for (int i = 0; i < checks.Length; i++)
+                checks[i] = Compute(hash, buffer, text, CheckOffset(i, text.Length));
+            return checks;
+        }
+
+        internal bool Matches(int start, int length, Fingerprint[] checks)
+        {
+            if (start < 0 || start + length > Length) return false;
+            for (int i = 0; i < checks.Length; i++)
+            {
+                var expected = windows[start + CheckOffset(i, length)];
+                if (checks[i].Low != expected.Low || checks[i].High != expected.High) return false;
+            }
+            return true;
+        }
+
+        private static int CheckOffset(int index, int length)
+        {
+            // Overlap the last block as needed. Every character is tested.
+            return Math.Min(index * Units, length - Units);
+        }
+
+        private static byte[] NewSalt()
+        {
+            var bytes = new byte[SaltBytes];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(bytes);
+            return bytes;
+        }
+
+        private static byte[] NewBuffer()
+        {
+            var buffer = new byte[SaltBytes + Units * 2];
+            Array.Copy(Salt, buffer, SaltBytes);
+            return buffer;
+        }
+
+        private static Fingerprint Compute(HashAlgorithm hash, byte[] buffer, string text, int start)
+        {
+            for (int offset = 0; offset < Units; offset++)
+            {
+                char unit = text[start + offset];
+                buffer[SaltBytes + offset * 2] = (byte)unit;
+                buffer[SaltBytes + offset * 2 + 1] = (byte)(unit >> 8);
+            }
+            var digest = hash.ComputeHash(buffer);
+            return new Fingerprint { Low = BitConverter.ToUInt64(digest, 0), High = BitConverter.ToUInt64(digest, 8) };
+        }
+    }
+}

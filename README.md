@@ -1,0 +1,95 @@
+# Codex Context Viewer
+
+[简体中文](#简体中文) · [English](#english)
+
+## 简体中文
+
+Codex Context Viewer 是面向 Microsoft Store 版 Codex 的 Windows x64 独立监控工具。启动后，顶栏、圆球和紧凑浮层跟随 Codex 窗口。需要核对调用、回合或费用时，可以打开独立工作台或右侧伴生视图。
+
+- **日常读数**涵盖上下文占用、长短周期额度快照、生成速度、累计 Token 与实时请求。
+- **工作台**的 12 个模块支持布局预设与自定义，覆盖上下文解剖、执行轨迹、模型对比、活动热力图和会话档案。费用卡独立展示参考 API 计价、缓存节省与缺价笔数。
+- **会话作用域**在可见文本唯一匹配后自动跟随。无法确认时显示未知，也可主动粘贴官方会话深链或从最近活跃会话中选择。
+- **本机管理**支持简中、繁中和英文，可复制或导出脱敏诊断。安装、更新、回滚和卸载均由使用者明确触发。
+
+### 截图
+
+以下界面全部使用合成数据。
+
+| 顶栏与六瓣圆球 | 紧凑浮层 |
+| --- | --- |
+| ![顶栏和六瓣圆球](docs/assets/controls.png) | ![紧凑浮层](docs/assets/compact-panel.png) |
+| [12 模块工作台](docs/assets/workbench.png) | [CTX-25 费用与缓存](docs/assets/cost-and-cache.png) |
+| [速度走势和活动热力图](docs/assets/speed-and-activity.png) | [深色设置](docs/assets/dark-settings.png) |
+
+### 下载安装
+
+需要 Windows 11 x64 和 WebView2 Runtime。下载 [v0.2.0 Windows x64 ZIP][zip] 和 [SHA256SUMS.txt][sha] 至同一目录，校验后解压并打开 `Install.cmd`。切回 Codex 后，在顶栏点上下文环，或从圆球打开浮层。ZIP 包和可执行文件均未签名。
+
+```powershell
+$expected = ((Get-Content -LiteralPath .\SHA256SUMS.txt -TotalCount 1) -split '\s+')[0]
+$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexContextViewer-0.2.0-windows-x64.zip).Hash
+if ($actual -ine $expected) { throw 'SHA256 校验失败' }
+```
+
+安装目录提供 `Start.cmd`、`Status.cmd`、`Stop.cmd` 和 `Uninstall.cmd`。升级、数据保留和回滚见[使用指南](docs/使用指南.md)。版本区别见[发布说明](docs/Release-Notes-0.2.0.md)。
+
+### 命令行与回环看板
+
+在安装目录的终端运行下列命令。使用 `-Restart -BuildDirectory` 启用封存构建后，源码目录也可运行 `scripts\viewer-cli.ps1`。
+
+```powershell
+.\ViewerCLI.cmd --help
+.\ViewerCLI.cmd usage --period week --source desktop --json
+.\ViewerCLI.cmd monitor --once --json
+.\ViewerCLI.cmd dashboard --port 0 --no-open
+```
+
+看板仅监听 `127.0.0.1`，启动后会打印包含临时访问路径的本机 URL。打开该 URL 查看用量，按 `Ctrl+C` 结束服务。
+
+### 支持范围
+
+当前验证基线为 Windows 11 x64（build 26200）及 Microsoft Store `OpenAI.Codex` `26.1120.6357.0`。后续宿主版本和其他发行渠道需单独验证。路线 B 使用 Viewer 自有窗口承载标题区、浮层、伴生视图与工作台，因此宿主输入框底栏、回复尾部与原生右侧标签不在支持范围内。常规运行只读使用本机 Codex 会话索引和 rollout 记录。额度、速度与费用以可观测数据为准，参考 API 费用与订阅实付分列。
+
+## English
+
+Codex Context Viewer is an independent Windows x64 overlay and workbench for the Microsoft Store edition of Codex. Its compact title-bar readings, radial shortcuts, and side companion follow the active Codex window. The workbench provides 12 modules, configurable layouts, usage and cache accounting, execution traces, speed comparison, and activity history. The screenshots above are synthetic.
+
+**Install** on Windows 11 x64 with WebView2 Runtime. Download the [v0.2.0 ZIP][zip] and [SHA256 file][sha], run the PowerShell check above, then extract the ZIP and open `Install.cmd`. The binaries are unsigned. Use the system tray to restore hidden Viewer controls. See the [User Guide](docs/使用指南.md) and [Release Notes](docs/Release-Notes-0.2.0.md) for updates, rollback, and data retention.
+
+**CLI and dashboard** use `ViewerCLI.cmd --help` from the install directory. `usage --period week --json` returns UTC-aligned usage, `monitor --once --json` returns a local sample, and `dashboard --port 0 --no-open` prints the temporary loopback URL. Press `Ctrl+C` to close the server.
+
+**Compatibility** was verified on Windows 11 x64 build 26200 and Microsoft Store `OpenAI.Codex` `26.1120.6357.0`. Viewer-owned windows provide attachment, docking, and the full workbench. The host composer, response footer, and native sidebar tabs are outside this integration. Normal operation reads supported local session records in read-only mode. An uncertain session stays unknown until a unique match or an explicit pin. Quota and timing reflect available logs, and estimated API costs are shown separately from subscription payments.
+
+## 从源码构建 / Build from source
+
+使用 Windows x64、PowerShell 7、Rust MSVC 工具链、Visual Studio 2022 的 C++ Build Tools 和 Windows SDK。渲染验收还需 Node.js、Playwright 和 Microsoft Edge。下列命令从任意盘符的仓库根目录执行。
+
+Use PowerShell 7 on Windows x64 with the Rust MSVC toolchain, Visual Studio 2022 C++ Build Tools, and the Windows SDK. The render tests also need Node.js, Playwright, and Microsoft Edge. Run the commands from your checkout on any drive.
+
+```powershell
+git clone https://github.com/zhulongqihan/CodexContextViewer.git
+Set-Location CodexContextViewer
+$env:CCV_RUN_ROOT = Join-Path $env:LOCALAPPDATA 'CodexContextViewer-Dev'
+.\scripts\start-viewer.ps1 -Build
+.\scripts\start-viewer.ps1 -Status
+```
+
+`CCV_RUN_ROOT` 未设置时使用上述用户级目录。测试可使用同一目录下独立的合成记录。要保留窗口跟随并暂停会话采集，可在启动前设 `CCV_DISABLE_ROLLOUTS=1`。
+
+`CCV_RUN_ROOT` defaults to the directory shown above. Tests use separate synthetic records. To follow windows with session collection disabled, set `CCV_DISABLE_ROLLOUTS=1` before launch.
+
+```powershell
+$testNode = Join-Path $env:CCV_RUN_ROOT 'browser-test'
+npm install --prefix $testNode playwright
+$env:CCV_PLAYWRIGHT_MODULE = Join-Path $testNode 'node_modules\playwright'
+$sealed = .\scripts\stage-build.ps1
+.\scripts\verify.ps1 -Suite Core -BuildDirectory $sealed.directory
+.\scripts\verify.ps1 -Suite Workbench -BuildDirectory $sealed.directory
+.\scripts\verify.ps1 -Suite HostIntegration -BuildDirectory $sealed.directory
+.\scripts\verify.ps1 -Suite Release -BuildDirectory $sealed.directory
+```
+
+许可证 / License · [MIT](LICENSE)
+
+[zip]: https://github.com/zhulongqihan/CodexContextViewer/releases/download/v0.2.0/CodexContextViewer-0.2.0-windows-x64.zip
+[sha]: https://github.com/zhulongqihan/CodexContextViewer/releases/download/v0.2.0/SHA256SUMS.txt

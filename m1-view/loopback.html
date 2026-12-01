@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Codex Context Viewer</title>
+  <link rel="stylesheet" href="loopback.css">
+  <script type="module" src="loopback.mjs"></script>
+</head>
+<body>
+  <main>
+    <header><div><h1>Codex Context Viewer</h1><p>本机用量看板</p></div><button id="refresh" type="button">刷新</button></header>
+    <p id="status" role="status">正在读取本机记录</p>
+    <section aria-labelledby="usage"><h2 id="usage">用量概览</h2><dl id="totals"></dl></section>
+    <section aria-labelledby="latest"><h2 id="latest">近期会话</h2><ul id="sessions"></ul></section>
+  </main>
+</body>
+</html>

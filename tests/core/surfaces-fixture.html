@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Viewer surfaces · synthetic fixture</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/gate.css">
+<link rel="stylesheet" href="/surfaces.css">
+<main id="surface"></main>
+<script type="module">
+  import { createBar, createOrb, createQuickMenu } from "/surfaces.mjs";
+
+  const prefs = { barMode: "complete", orbVisible: true, locale: "zh-CN", theme: "light", quotaPeriod: "auto" };
+  const snapshot = {
+    barMode: "complete", expanded: false,
+    identity: { status: "bound", usage: { contextTokens: 31350, contextWindow: 47500, totalTokens: 84918 },
+      activity: { speed: { tokensPerSecond: 37.8, timeToFirstTokenMs: 901 }, requestCount: 31 },
+      quota: { windows: [{ windowMinutes: 10080, usedPercent: 38, resetsAt: Date.now() / 1000 + 1000 }] } }
+  };
+  let widget;
+  let route;
+  const steps = [];
+  const api = {
+    prefs: () => prefs, locale: () => prefs.locale,
+    navigate: name => { steps.push(["navigate", name]); },
+    action: name => {
+      steps.push(["action", name]);
+      if (name === "toggle-orb") snapshot.expanded = !snapshot.expanded;
+      if (name === "orb-show") prefs.orbVisible = true;
+      if (name === "orb-hide") prefs.orbVisible = false;
+      widget.update(snapshot);
+    },
+  };
+  window.fixture = {
+    steps,
+    show(surface, change = {}) {
+      if (surface !== route) {
+        route = surface;
+        const root = document.createElement("main");
+        root.id = "surface";
+        document.querySelector("#surface").replaceWith(root);
+        widget = surface === "bar" ? createBar(root, api) : surface === "orb" ? createOrb(root, api) : createQuickMenu(root, api, surface);
+      }
+      Object.assign(prefs, change.prefs || {});
+      Object.assign(snapshot, change.snapshot || {});
+      document.documentElement.style.colorScheme = prefs.theme;
+      document.documentElement.lang = prefs.locale;
+      widget.update({ ...snapshot, route });
+      return widget;
+    },
+  };
+  window.fixture.show("bar");
+</script>

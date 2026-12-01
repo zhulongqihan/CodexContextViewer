@@ -1,0 +1,24 @@
+:root { color-scheme: light dark; font: 13px/1.4 "Segoe UI", "Microsoft YaHei UI", sans-serif; color: light-dark(#172328,#f0f2f4); }
+* { box-sizing: border-box; }
+body { margin: 0; background: transparent; overflow: hidden; }
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+button:focus-visible, input:focus-visible { outline: 2px solid #277ac6; outline-offset: 2px; }
+.bar { width: 160px; height: 36px; display: grid; grid-template-columns: 1fr 34px; }
+.bar button { border: 1px solid light-dark(#c1c9d0,#5d6874); padding: 0 6px; background: light-dark(#fdfefe,#22282d); }
+.bar button:first-child { border-radius: 8px 0 0 8px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bar button:last-child { border-radius: 0 8px 8px 0; border-left: 0; }
+.orb { position: relative; width: 130px; height: 130px; pointer-events: none; }
+.orb button { position: absolute; pointer-events: auto; border: 1px solid light-dark(#687683,#aab8c4); border-radius: 50%; color: light-dark(#172328,#edf3f7); background: light-dark(#fdfefe,#22282d); padding: 0; }
+.orb .center { left: 48px; top: 48px; width: 34px; height: 34px; touch-action: none; user-select: none; }
+.orb .petal { position: absolute; width: 22px; height: 22px; left: calc(54px + var(--x)); top: calc(54px + var(--y)); }
+.panel { width: 100vw; height: 100vh; overflow: auto; border: 1px solid light-dark(#c1c9d0,#5d6874); border-radius: 9px; background: light-dark(#fdfefe,#22282d); padding: 12px 14px; }
+.panel header, .panel .buttons { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.panel h1 { font-size: 17px; margin: 0; }
+.panel p { margin: 6px 0; }
+.panel dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 8px; margin: 9px 0; }
+.panel dt { color: light-dark(#53656f,#b5c0c9); }
+.panel dd { margin: 0; font-variant-numeric: tabular-nums; }
+.panel button, .panel input { background: light-dark(#f3f5f7,#303a43); border: 1px solid light-dark(#b7c2cb,#79858c); border-radius: 5px; padding: 4px 6px; }
+.panel input { width: 100%; min-width: 0; margin: 3px 0 6px; }
+[hidden] { display: none !important; }

@@ -1,0 +1,411 @@
+#include <Windows.h>
+#include <UIAutomation.h>
+#include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cwctype>
+#include <string>
+#include <utility>
+
+namespace {
+using Microsoft::WRL::ComPtr;
+
+constexpr int MaxParts = 7;
+constexpr int MaxUnits = 4096;
+constexpr int PartCapacity = MaxUnits + 1;
+constexpr int MinSubstantiveUnits = 20;
+constexpr int TargetParts = 3;
+// Window-relative points locate the main region, without reading any text.
+constexpr std::array<POINT, 5> MainSearchPoints{{{68, 47}, {75, 31}, {62, 62}, {80, 49}, {54, 52}}};
+// Visit the left and middle of the proven chat viewport in reading order.
+constexpr std::array<POINT, 12> SamplePoints{{
+    {53, 7}, {35, 14}, {45, 21}, {28, 28}, {54, 36}, {41, 44},
+    {33, 52}, {47, 60}, {25, 68}, {55, 76}, {38, 84}, {32, 92},
+}};
+
+enum Result {
+    Ok = 0, ClientUnavailable, HostUnavailable, ViewportUnproven, InsufficientParts,
+    ProviderFailed, ScopeChanged, RangeOrderUnproven, BudgetExceeded
+};
+
+struct WindowDpi {
+    DPI_AWARENESS_CONTEXT prior = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    ~WindowDpi() { if (prior) SetThreadDpiAwarenessContext(prior); }
+};
+
+struct UiaClient {
+    ComPtr<IUIAutomation3> api;
+    ComPtr<IUIAutomationTreeWalker> documents;
+    ComPtr<IUIAutomationTreeWalker> scope;
+    ComPtr<IUIAutomationCacheRequest> hitCache;
+
+    bool Ensure() {
+        if (api) return true;
+        UiaClient ready;
+        if (FAILED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&ready.api))) ||
+            FAILED(ready.api->put_AutoSetFocus(FALSE)) ||
+            FAILED(ready.api->put_ConnectionTimeout(80)) ||
+            FAILED(ready.api->put_TransactionTimeout(100))) return false;
+
+        auto control = [&](auto id) {
+            VARIANT value{};
+            value.vt = VT_I4;
+            value.lVal = id;
+            ComPtr<IUIAutomationCondition> condition;
+            ready.api->CreatePropertyCondition(UIA_ControlTypePropertyId, value, &condition);
+            return condition;
+        };
+        auto role = [&](const wchar_t* name) {
+            VARIANT value{};
+            value.vt = VT_BSTR;
+            value.bstrVal = SysAllocString(name);
+            ComPtr<IUIAutomationCondition> condition;
+            if (value.bstrVal) ready.api->CreatePropertyCondition(UIA_AriaRolePropertyId, value, &condition);
+            VariantClear(&value);
+            return condition;
+        };
+
+        auto documentCondition = control(UIA_DocumentControlTypeId);
+        const std::array<ComPtr<IUIAutomationCondition>, 12> scopeBoundaries{
+            role(L"main"),
+            control(UIA_EditControlTypeId), control(UIA_ToolBarControlTypeId), control(UIA_ButtonControlTypeId),
+            control(UIA_MenuControlTypeId), role(L"textbox"), role(L"navigation"), role(L"dialog"),
+            role(L"complementary"), role(L"status"), role(L"toolbar"), role(L"menu")
+        };
+        std::array<IUIAutomationCondition*, scopeBoundaries.size()> raw{};
+        std::transform(scopeBoundaries.begin(), scopeBoundaries.end(), raw.begin(), [](const auto& entry) { return entry.Get(); });
+        ComPtr<IUIAutomationCondition> scopeCondition;
+        if (!documentCondition || std::find(raw.begin(), raw.end(), nullptr) != raw.end() ||
+            FAILED(ready.api->CreateOrConditionFromNativeArray(raw.data(), static_cast<int>(raw.size()), &scopeCondition)) ||
+            FAILED(ready.api->CreateTreeWalker(documentCondition.Get(), &ready.documents)) ||
+            FAILED(ready.api->CreateTreeWalker(scopeCondition.Get(), &ready.scope)) ||
+            FAILED(ready.api->CreateCacheRequest(&ready.hitCache)) ||
+            FAILED(ready.hitCache->put_TreeScope(TreeScope_Element))) return false;
+        for (auto property : {UIA_ControlTypePropertyId, UIA_ProcessIdPropertyId, UIA_IsOffscreenPropertyId, UIA_BoundingRectanglePropertyId})
+            if (FAILED(ready.hitCache->AddProperty(property))) return false;
+        *this = std::move(ready);
+        return true;
+    }
+};
+
+// The managed worker has one MTA dispatch thread. Reuse the native COM client
+// across requests and release it explicitly from that thread at shutdown.
+UiaClient* client = nullptr;
+
+struct Widgets {
+    HWND host;
+    DWORD pid;
+    HWND widget = nullptr;
+    int count = 0;
+};
+
+BOOL CALLBACK CollectWidget(HWND child, LPARAM context) {
+    auto& selection = *reinterpret_cast<Widgets*>(context);
+    wchar_t name[64]{};
+    DWORD process = 0;
+    if (GetAncestor(child, GA_ROOT) != selection.host || !IsWindowVisible(child) ||
+        !GetWindowThreadProcessId(child, &process) || process != selection.pid ||
+        !GetClassNameW(child, name, static_cast<int>(std::size(name))) ||
+        wcscmp(name, L"Chrome_RenderWidgetHostHWND") != 0) return TRUE;
+    selection.widget = child;
+    return ++selection.count < 2;
+}
+
+bool SameElement(UiaClient& uia, IUIAutomationElement* left, IUIAutomationElement* right) {
+    BOOL same = FALSE;
+    return left && right && SUCCEEDED(uia.api->CompareElements(left, right, &same)) && same;
+}
+
+ComPtr<IUIAutomationElement> WidgetDocument(UiaClient& uia, HWND widget) {
+    ComPtr<IUIAutomationElement> element;
+    if (!widget || FAILED(uia.api->ElementFromHandle(widget, &element)) || !element) return {};
+    CONTROLTYPEID type = 0;
+    if (FAILED(element->get_CurrentControlType(&type))) return {};
+    if (type == UIA_DocumentControlTypeId) return element;
+
+    ComPtr<IUIAutomationTreeWalker> walk;
+    ComPtr<IUIAutomationElement> child;
+    if (FAILED(uia.api->get_ControlViewWalker(&walk)) ||
+        FAILED(walk->GetFirstChildElement(element.Get(), &child)) || !child ||
+        FAILED(child->get_CurrentControlType(&type)) || type != UIA_DocumentControlTypeId) return {};
+    ComPtr<IUIAutomationElement> sibling;
+    if (FAILED(walk->GetNextSiblingElement(child.Get(), &sibling)) || sibling) return {};
+    return child;
+}
+
+bool IsPointInWindow(HWND host, POINT point) {
+    return GetAncestor(WindowFromPoint(point), GA_ROOT) == host;
+}
+
+bool Contains(RECT box, POINT point) {
+    return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
+}
+
+bool IsVisibleHit(IUIAutomationElement* hit, DWORD pid, POINT point) {
+    int process = 0;
+    BOOL offscreen = TRUE;
+    RECT bounds{};
+    return SUCCEEDED(hit->get_CachedProcessId(&process)) && static_cast<DWORD>(process) == pid &&
+        SUCCEEDED(hit->get_CachedIsOffscreen(&offscreen)) && !offscreen &&
+        SUCCEEDED(hit->get_CachedBoundingRectangle(&bounds)) && Contains(bounds, point);
+}
+
+POINT PointIn(RECT bounds, POINT percent) {
+    return {bounds.left + (bounds.right - bounds.left) * percent.x / 100,
+            bounds.top + (bounds.bottom - bounds.top) * percent.y / 100};
+}
+
+bool IsMainRegion(IUIAutomationElement* element) {
+    BSTR role = nullptr;
+    const bool isMain = SUCCEEDED(element->get_CurrentAriaRole(&role)) && role && wcscmp(role, L"main") == 0;
+    SysFreeString(role);
+    return isMain;
+}
+
+bool RangeInside(IUIAutomationTextRange* range, RECT viewport, const POINT* hit = nullptr) {
+    SAFEARRAY* boxes = nullptr;
+    if (FAILED(range->GetBoundingRectangles(&boxes)) || !boxes) return false;
+    double* data = nullptr;
+    bool inside = false;
+    bool coversHit = false;
+    if (SafeArrayGetDim(boxes) == 1 && boxes->rgsabound[0].cElements > 0 &&
+        boxes->rgsabound[0].cElements <= 64 && boxes->rgsabound[0].cElements % 4 == 0 &&
+        SUCCEEDED(SafeArrayAccessData(boxes, reinterpret_cast<void**>(&data)))) {
+        inside = true;
+        for (ULONG i = 0; i < boxes->rgsabound[0].cElements; i += 4) {
+            const auto [x, y, width, height] = std::array<double, 4>{data[i], data[i + 1], data[i + 2], data[i + 3]};
+            if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(width) || !std::isfinite(height) ||
+                width < 0 || height <= 0 || x < viewport.left - 1 || x + width > viewport.right + 1 ||
+                y < viewport.top - 1 || y + height > viewport.bottom + 1) {
+                inside = false;
+                break;
+            }
+            if (hit && hit->y >= y - 1 && hit->y <= y + height + 1) coversHit = true;
+        }
+        SafeArrayUnaccessData(boxes);
+    }
+    SafeArrayDestroy(boxes);
+    return inside && (!hit || coversHit);
+}
+
+bool Within(IUIAutomationTextRange* inner, IUIAutomationTextRange* outer) {
+    int starts = -1, ends = 1;
+    return SUCCEEDED(inner->CompareEndpoints(TextPatternRangeEndpoint_Start, outer,
+            TextPatternRangeEndpoint_Start, &starts)) && starts >= 0 &&
+        SUCCEEDED(inner->CompareEndpoints(TextPatternRangeEndpoint_End, outer, TextPatternRangeEndpoint_End, &ends)) && ends <= 0;
+}
+
+template<typename Observe>
+void ForEachPositionedLine(IUIAutomationTextRange* leaf, RECT viewport, const POINT* point, ULONGLONG deadline, Observe observe) {
+    ComPtr<IUIAutomationTextRange> cursor;
+    if (FAILED(leaf->Clone(&cursor)) ||
+        FAILED(cursor->MoveEndpointByRange(TextPatternRangeEndpoint_End, leaf, TextPatternRangeEndpoint_Start))) return;
+    // Inspect only positioned child lines. On this provider the document's
+    // position-based range can be the outer embedded-object marker.
+    for (int i = 0; i < 8 && GetTickCount64() < deadline; ++i) {
+        ComPtr<IUIAutomationTextRange> line;
+        if (FAILED(cursor->Clone(&line)) || FAILED(line->ExpandToEnclosingUnit(TextUnit_Line))) return;
+        int starts = 0, ends = 0, advanced = 0;
+        if (FAILED(line->CompareEndpoints(TextPatternRangeEndpoint_Start, leaf, TextPatternRangeEndpoint_Start, &starts)) ||
+            FAILED(line->CompareEndpoints(TextPatternRangeEndpoint_End, leaf, TextPatternRangeEndpoint_End, &ends)) ||
+            (starts < 0 && FAILED(line->MoveEndpointByRange(TextPatternRangeEndpoint_Start, leaf, TextPatternRangeEndpoint_Start))) ||
+            (ends > 0 && FAILED(line->MoveEndpointByRange(TextPatternRangeEndpoint_End, leaf, TextPatternRangeEndpoint_End))) ||
+            FAILED(line->CompareEndpoints(TextPatternRangeEndpoint_End, cursor.Get(), TextPatternRangeEndpoint_End, &advanced)) ||
+            advanced <= 0) return;
+        if (RangeInside(line.Get(), viewport, point) && !observe(line)) return;
+        if (ends >= 0 ||
+            FAILED(cursor->MoveEndpointByRange(TextPatternRangeEndpoint_Start, line.Get(), TextPatternRangeEndpoint_End)) ||
+            FAILED(cursor->MoveEndpointByRange(TextPatternRangeEndpoint_End, line.Get(), TextPatternRangeEndpoint_End))) return;
+    }
+}
+
+std::wstring Text(IUIAutomationTextRange* range) {
+    BSTR text = nullptr;
+    std::wstring value;
+    if (SUCCEEDED(range->GetText(PartCapacity, &text)) && text && SysStringLen(text) <= MaxUnits)
+        value.assign(text, SysStringLen(text));
+    SysFreeString(text);
+    if (value.find_first_of(L"\uFFFC\u0000", 0, 2) != std::wstring::npos ||
+        std::count_if(value.begin(), value.end(), [](wchar_t ch) { return !iswspace(ch); }) < MinSubstantiveUnits) return {};
+    return value;
+}
+
+bool Token(IUIAutomationElement* document, RECT viewport, std::uint64_t& result) {
+    SAFEARRAY* id = nullptr;
+    if (FAILED(document->GetRuntimeId(&id)) || !id) return false;
+    LONG* data = nullptr;
+    result = 14695981039346656037ULL;
+    auto mix = [&](LONG item) { result = (result ^ static_cast<std::uint32_t>(item)) * 1099511628211ULL; };
+    bool valid = SafeArrayGetDim(id) == 1 && id->rgsabound[0].cElements > 0 && id->rgsabound[0].cElements <= 64 &&
+        SUCCEEDED(SafeArrayAccessData(id, reinterpret_cast<void**>(&data)));
+    if (valid) {
+        for (ULONG i = 0; i < id->rgsabound[0].cElements; ++i) mix(data[i]);
+        SafeArrayUnaccessData(id);
+        for (LONG edge : {viewport.left, viewport.top, viewport.right, viewport.bottom}) mix(edge);
+    }
+    SafeArrayDestroy(id);
+    return valid;
+}
+
+Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, int& count, std::uint64_t& token,
+    std::uint32_t& lineMask, int* stats) {
+    const auto deadline = GetTickCount64() + static_cast<unsigned>(budgetMs);
+    const WindowDpi dpi;
+    RECT hostBounds{};
+    DWORD observed = 0;
+    if (!dpi.prior || !IsWindowVisible(host) || IsIconic(host) || GetAncestor(host, GA_ROOT) != host ||
+        !GetWindowThreadProcessId(host, &observed) || observed != pid || !GetWindowRect(host, &hostBounds))
+        return HostUnavailable;
+    const LONG width = hostBounds.right - hostBounds.left, height = hostBounds.bottom - hostBounds.top;
+    if (width < 400 || height < 360) return ViewportUnproven;
+
+    if (!client) client = new UiaClient;
+    if (!client->Ensure()) return ClientUnavailable;
+    auto& uia = *client;
+    Widgets widgets{host, pid};
+    EnumChildWindows(host, CollectWidget, reinterpret_cast<LPARAM>(&widgets));
+    if (widgets.count > 1) return ViewportUnproven;
+    auto rendererDoc = WidgetDocument(uia, widgets.widget);
+
+    ComPtr<IUIAutomationElement> main, document;
+    ComPtr<IUIAutomationTextPattern> pattern;
+    ComPtr<IUIAutomationTextRange> previous;
+    ComPtr<IUIAutomationTextRange> firstLeaf;
+    RECT mainBounds{};
+    RECT viewport{};
+    const RECT lane{hostBounds.left, hostBounds.top + height * 16 / 100,
+                    hostBounds.right, hostBounds.top + height * 83 / 100};
+    for (POINT location : MainSearchPoints) {
+        if (GetTickCount64() >= deadline) return BudgetExceeded;
+        const auto point = PointIn(hostBounds, location);
+        if (!IsPointInWindow(host, point)) continue;
+        ComPtr<IUIAutomationElement> hit, candidateMain;
+        if (FAILED(uia.api->ElementFromPointBuildCache(point, uia.hitCache.Get(), &hit)) || !hit ||
+            !IsVisibleHit(hit.Get(), pid, point) ||
+            FAILED(uia.scope->NormalizeElement(hit.Get(), &candidateMain)) || !candidateMain || !IsMainRegion(candidateMain.Get()) ||
+            FAILED(candidateMain->get_CurrentBoundingRectangle(&mainBounds)) || !Contains(mainBounds, point) ||
+            !IntersectRect(&viewport, &lane, &mainBounds) || !Contains(viewport, point)) continue;
+        main = candidateMain;
+        break;
+    }
+    if (!main || FAILED(uia.documents->NormalizeElement(main.Get(), &document)) || !document ||
+        (rendererDoc && !SameElement(uia, rendererDoc.Get(), document.Get()))) return ViewportUnproven;
+    if (FAILED(document->GetCurrentPatternAs(UIA_TextPatternId, IID_PPV_ARGS(&pattern))) || !pattern)
+        return ProviderFailed;
+
+    auto store = [&](const std::wstring& content, bool line) {
+        if (line) lineMask |= 1U << count;
+        std::copy(content.begin(), content.end(), output + count * PartCapacity);
+        lengths[count++] = static_cast<int>(content.size());
+    };
+    for (POINT location : SamplePoints) {
+        if (GetTickCount64() >= deadline) return BudgetExceeded;
+        const auto point = PointIn(viewport, location);
+        if (!IsPointInWindow(host, point)) continue;
+        ++stats[0];
+        ComPtr<IUIAutomationElement> hit;
+        CONTROLTYPEID hitType = 0;
+        if (FAILED(uia.api->ElementFromPointBuildCache(point, uia.hitCache.Get(), &hit)) || !hit ||
+            FAILED(hit->get_CachedControlType(&hitType)) || hitType != UIA_TextControlTypeId ||
+            !IsVisibleHit(hit.Get(), pid, point)) continue;
+        ++stats[1];
+        ComPtr<IUIAutomationElement> hitMain;
+        if (FAILED(uia.scope->NormalizeElement(hit.Get(), &hitMain)) || !hitMain || !IsMainRegion(hitMain.Get())) continue;
+        ++stats[2];
+        if (!SameElement(uia, main.Get(), hitMain.Get())) return ViewportUnproven;
+        if (!Contains(viewport, point) || !IsPointInWindow(host, point)) continue;
+        ++stats[3];
+
+        ComPtr<IUIAutomationTextRange> leaf;
+        if (FAILED(pattern->RangeFromChild(hit.Get(), &leaf)) || !leaf) continue;
+        ++stats[4];
+        ComPtr<IUIAutomationTextRange> selected;
+        bool line = false;
+        if (rendererDoc) {
+            // The current Desktop provider's Document RangeFromPoint can return
+            // only an embedded-object marker. Use its hit text leaf when it is
+            // already entirely in view, or verify a clipped line against it.
+            ComPtr<IUIAutomationTextRange> pointLine;
+            if (SUCCEEDED(pattern->RangeFromPoint(point, &pointLine)) && pointLine &&
+                SUCCEEDED(pointLine->ExpandToEnclosingUnit(TextUnit_Line)) &&
+                Within(pointLine.Get(), leaf.Get()) && RangeInside(pointLine.Get(), viewport, &point)) {
+                selected = pointLine;
+                line = true;
+            }
+        }
+        if (!selected && RangeInside(leaf.Get(), viewport)) selected = leaf;
+        if (!selected) ForEachPositionedLine(leaf.Get(), viewport, &point, deadline, [&](const auto& visible) {
+            selected = visible;
+            line = true;
+            return false;
+        });
+        if (!selected) continue;
+        ++stats[5];
+        if (previous) {
+            BOOL same = FALSE;
+            int order = 0;
+            if (FAILED(previous->Compare(selected.Get(), &same))) return RangeOrderUnproven;
+            if (same) continue;
+            if (FAILED(previous->CompareEndpoints(TextPatternRangeEndpoint_End, selected.Get(),
+                    TextPatternRangeEndpoint_Start, &order)) || order > 0) return RangeOrderUnproven;
+        }
+        const auto content = Text(selected.Get());
+        if (content.empty()) continue;
+        ++stats[6];
+        if (count == 0) firstLeaf = leaf;
+        store(content, line);
+        previous = selected;
+        if (count >= TargetParts) break;
+    }
+    if (GetTickCount64() >= deadline) return BudgetExceeded;
+    if (stats[0] == 0) return ViewportUnproven;
+    if (count == 1 && firstLeaf) {
+        // A single point can land inside a wrapped paragraph. Use two provider
+        // line ranges only if their endpoints and visible geometry prove two
+        // separate portions. The matcher still demands their ordered uniqueness.
+        count = 0;
+        lineMask = 0;
+        previous.Reset();
+        bool orderProven = true;
+        ForEachPositionedLine(firstLeaf.Get(), viewport, nullptr, deadline, [&](const auto& visible) {
+            const auto content = Text(visible.Get());
+            if (content.empty()) return true;
+            if (previous) {
+                int order = 0;
+                orderProven = SUCCEEDED(previous->CompareEndpoints(TextPatternRangeEndpoint_End, visible.Get(),
+                    TextPatternRangeEndpoint_Start, &order)) && order <= 0;
+                if (!orderProven) return false;
+            }
+            store(content, true);
+            previous = visible;
+            return count < 2;
+        });
+        if (!orderProven) return RangeOrderUnproven;
+    }
+    if (count < 2) return InsufficientParts;
+    RECT current{}, currentMain{};
+    if (!GetWindowRect(host, &current) || !EqualRect(&current, &hostBounds) ||
+        FAILED(main->get_CurrentBoundingRectangle(&currentMain)) || !EqualRect(&currentMain, &mainBounds) ||
+        !Token(document.Get(), viewport, token))
+        return ScopeChanged;
+    return GetTickCount64() < deadline ? Ok : BudgetExceeded;
+}
+}
+
+extern "C" __declspec(dllexport) int ccv_read_visible_v2(HWND host, DWORD pid, int budgetMs,
+    wchar_t* output, int* lengths, int* count, std::uint64_t* token, std::uint32_t* lineMask, int* stats) noexcept {
+    if (!output || !lengths || !count || !token || !lineMask || !stats || budgetMs < 1 || budgetMs > 2500) return ProviderFailed;
+    *count = 0;
+    *token = 0;
+    *lineMask = 0;
+    try { return Read(host, pid, budgetMs, output, lengths, *count, *token, *lineMask, stats); }
+    catch (...) { return ProviderFailed; }
+}
+
+extern "C" __declspec(dllexport) void ccv_close_uia() noexcept {
+    delete client;
+    client = nullptr;
+}

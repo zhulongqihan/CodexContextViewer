@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>Codex Context Viewer · M0 交互定稿</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="viewer.css">
+  <script src="viewer.js" defer></script>
+  <script src="content.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#content-title">跳到内容</a>
+  <div class="preview-strip" aria-label="交互演示控制">
+    <span class="preview-name">M0 交互预览 <span class="preview-data">合成数据</span></span>
+    <div class="preview-controls">
+      <label>窗口 <select id="demo-window"><option value="A">窗口 A</option><option value="B">窗口 B</option></select></label>
+      <label>宿主会话 <select id="demo-thread"><option value="A">采集器边界</option><option value="B">索引增量读取</option></select></label>
+      <label>状态 <select id="demo-scenario"><option value="ready">正常</option><option value="unknown">身份未知</option><option value="pinned">已固定</option><option value="empty">空态</option><option value="stale">过期</option><option value="error">读取失败</option><option value="restart">待重启</option><option value="quota-partial">短周期缺数</option></select></label>
+      <label>顶栏 <select id="demo-toolbar"><option value="auto">随窗口宽度</option><option value="full">完整</option><option value="compact">精简</option><option value="hidden">隐藏</option></select></label>
+    </div>
+  </div>
+
+  <header class="product-bar" aria-label="Viewer 顶栏">
+    <div class="wordmark">
+      <span class="brand-mark" data-icon="brand" aria-hidden="true"></span>
+      <span>Context Viewer</span>
+    </div>
+    <div id="top-indicators" class="top-indicators"></div>
+    <div class="top-actions">
+      <button class="icon-button" type="button" data-action="surface" id="surface-control"></button>
+      <button class="icon-button" type="button" data-action="theme" aria-label="切换 Viewer 主题" title="切换 Viewer 主题" data-icon="sun"></button>
+      <div class="menu-anchor">
+        <button class="icon-button" type="button" id="more-button" data-action="more" aria-label="更多入口" title="更多入口" aria-expanded="false" data-icon="more"></button>
+        <div id="more-menu" class="popover action-menu" hidden></div>
+      </div>
+    </div>
+  </header>
+
+  <div id="desktop">
+    <div class="host-surface" id="host" hidden>
+      <div class="host-side" aria-hidden="true"><span></span><span></span><span></span></div>
+      <section class="host-thread">
+        <div class="host-heading"><span class="host-mark" data-icon="window" aria-hidden="true"></span><div><h2>Codex 宿主窗口</h2><p id="host-thread-label"></p></div></div>
+        <div class="host-bubble host-request">理清采集器中读取、身份归属与界面更新的边界。</div>
+        <div class="host-bubble">我会先梳理事件来源，再核对每个窗口的绑定和恢复流程。</div>
+        <button type="button" class="action-button" data-action="show-viewer">打开 Viewer 浮层</button>
+      </section>
+    </div>
+    <div class="workbench" id="viewer">
+      <nav class="rail" aria-label="Viewer 导航">
+        <div id="side-nav"></div>
+        <div class="rail-footer">
+          <button class="nav-link" type="button" data-nav="settings"><span data-icon="settings" aria-hidden="true"></span>设置</button>
+          <div id="scope-summary"></div>
+        </div>
+      </nav>
+      <main class="pane" id="pane" aria-labelledby="content-title">
+        <div class="page-head">
+          <div><h1 id="content-title" tabindex="-1"></h1><p id="content-subtitle"></p></div>
+          <div class="page-actions" id="page-actions"></div>
+        </div>
+        <div id="notice"></div>
+        <div id="content"></div>
+      </main>
+    </div>
+  </div>
+
+  <section class="radial" id="radial" aria-label="悬浮圆球">
+    <div class="petals" id="petals" role="group" aria-label="圆球六个入口" hidden></div>
+    <button type="button" class="orb" id="orb" aria-label="展开悬浮圆球" aria-controls="petals" aria-expanded="false"></button>
+  </section>
+  <div class="tray">
+    <button type="button" class="icon-button" id="tray-button" aria-label="Viewer 托盘入口预览" title="Viewer 托盘入口预览" aria-expanded="false" data-action="tray" data-icon="tray"></button>
+    <div id="tray-menu" class="popover action-menu" hidden></div>
+  </div>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <dialog id="pin-dialog" aria-labelledby="pin-title">
+    <form id="pin-form">
+      <div class="dialog-head">
+        <h2 id="pin-title">固定会话</h2>
+        <button class="icon-button" type="button" data-action="pin-close" aria-label="关闭" data-icon="close"></button>
+      </div>
+      <p>粘贴你从 Codex 复制的会话深链。宿主切换聊天时，Viewer 继续展示这条会话。</p>
+      <label for="pin-link">会话深链</label>
+      <input type="text" id="pin-link" name="pin-link" autocomplete="off" spellcheck="false" placeholder="codex://threads/…" aria-describedby="pin-error" required>
+      <p class="field-error" id="pin-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" class="subtle-button" data-action="example-link">填入演示深链</button>
+        <button type="submit" class="action-button">验证并固定</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

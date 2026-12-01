@@ -1,0 +1,44 @@
+.m4-settings { display: grid; gap: 17px; color: var(--text); width: min(100%, 840px); min-width: 0; }
+.m4-sections { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 6px; padding: 0 0 11px; border-bottom: 1px solid var(--line); }
+.m4-settings .m4-button {
+  color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
+  min-height: 30px; padding: 4px 9px; font: inherit; font-size: 12px; cursor: pointer;
+}
+.m4-settings .m4-button:not(:disabled):hover { background: var(--hover); }
+.m4-settings .m4-button:disabled { opacity: .58; cursor: default; }
+.m4-settings .m4-sections .m4-button { border-color: transparent; background: transparent; color: var(--muted); text-align: start; }
+.m4-settings .m4-sections .m4-button[aria-current], .m4-settings .m4-button.is-primary {
+  border-color: var(--line); background: var(--accent-soft); color: var(--accent); font-weight: 600;
+}
+.m4-settings :is(button, select, input, textarea):focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+.m4-content, .m4-section-body, .m4-form { display: grid; gap: 10px; min-width: 0; }
+.m4-settings .m4-content h2 { font-size: 18px; font-weight: 650; line-height: 1.3; margin: 0; }
+.m4-settings .m4-content h3 { font-size: 14px; font-weight: 650; line-height: 1.4; margin: 0; }
+.m4-settings .m4-content h2:focus { outline: none; }
+.m4-settings .m4-note { margin: 0; max-width: 68ch; color: var(--muted); font-size: 12px; line-height: 1.55; }
+.m4-rule { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 13px; margin-top: 4px; }
+.m4-settings .m4-facts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(190px,100%),1fr)); gap: 9px 16px; margin: 0; }
+.m4-settings .m4-facts dt { color: var(--muted); font-size: 12px; }
+.m4-settings .m4-facts dd { margin: 2px 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.m4-settings .m4-field { display: grid; grid-template-columns: minmax(0,1fr) minmax(110px,46%); gap: 10px; align-items: center; max-width: 460px; }
+.m4-settings .m4-text-field { grid-template-columns: 1fr; }
+.m4-settings .m4-field :is(select, input, textarea) {
+  width: 100%; min-width: 0; min-height: 32px; padding: 4px 8px; margin: 0;
+  border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); font: inherit;
+}
+.m4-settings textarea { resize: vertical; }
+.m4-check { display: inline-flex; align-items: center; gap: 8px; width: fit-content; }
+.m4-settings .m4-check input { width: 15px; min-height: 0; height: 15px; margin: 0; accent-color: var(--accent); }
+.m4-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.m4-settings .m4-code { font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 9px 11px; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; }
+.m4-settings .m4-notice { line-height: 1.5; overflow-wrap: anywhere; font-size: 12px; padding: 6px 8px; color: var(--text); background: var(--raised); border-radius: 6px; }
+.m4-settings .m4-notice.is-error { color: var(--danger); }
+.m4-version { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.m2-panel .m4-version, .wb-root .m4-version { background: transparent; border: 0; color: var(--muted); border-radius: 6px; font-size: 11px; min-height: 25px; padding: 3px 6px; }
+.m2-panel .m4-version:hover, .wb-root .m4-version:hover { background: var(--hover); color: var(--text); }
+.m2-panel .m2-section.m4-connection-link .m2-secondary { align-self: flex-start; }
+.wb-title .wb-scope-action { background: transparent; border: 0; padding: 2px 4px; margin-inline-start: -4px; min-height: 0; }
+.m2-panel .m4-reminder { color: var(--amber); background: var(--amber-bg); padding: 6px 9px; border-radius: 6px; }
+:root[data-reduced-motion="true"] :is(.m2-panel,.wb-root,.daily-stage) *, :root[data-reduced-motion="true"] :is(.m2-panel,.wb-root,.daily-stage) *::before, :root[data-reduced-motion="true"] :is(.m2-panel,.wb-root,.daily-stage) *::after {
+  animation-duration: .01ms; scroll-behavior: auto; transition-duration: .01ms;
+}
