@@ -283,6 +283,33 @@ pub fn open_browser(url: &str) -> Result<(), String> {
 
 struct Board { url: String, worker: JoinHandle<()> }
 
+#[derive(Default)]
+struct DashboardCache {
+    reader: Option<Collector>,
+    body: Vec<u8>,
+    refreshed_at: Option<Instant>,
+}
+
+impl DashboardCache {
+    fn snapshot(&mut self, root: &Path) -> io::Result<&[u8]> {
+        if self.refreshed_at.is_none_or(|at| at.elapsed() >= Duration::from_secs(2)) {
+            if self.reader.is_none() {
+                self.reader = Collector::open_live(root.to_owned()).ok();
+            }
+            let mut data = json!({"source":"rollout", "coverage":"unavailable"});
+            if let Some(reader) = &mut self.reader {
+                if refresh(reader).is_ok() {
+                    data = reader.dashboard_analytics();
+                    data["refreshedAtMillis"] = json!(unix_millis());
+                }
+            }
+            self.body = serde_json::to_vec(&data).map_err(io::Error::other)?;
+            self.refreshed_at = Some(Instant::now());
+        }
+        Ok(&self.body)
+    }
+}
+
 fn start_board(port: u16) -> io::Result<Board> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
     let authority = listener.local_addr()?.to_string();
@@ -290,21 +317,17 @@ fn start_board(port: u16) -> io::Result<Board> {
     let url = format!("http://{authority}{base}");
     let root = data_root()?;
     let worker = thread::spawn(move || {
-        let mut reader = None;
+        let mut cache = DashboardCache::default();
         for stream in listener.incoming().flatten() {
-            let _ = handle_request(stream, &authority, &base, || {
-                if reader.is_none() { reader = Collector::open_live(root.clone()).ok(); }
-                if let Some(reader) = &mut reader {
-                    if refresh(reader).is_ok() { return reader.local_analytics(); }
-                }
-                json!({"source":"rollout", "coverage":"unavailable"})
-            });
+            let cache = &mut cache;
+            let root = &root;
+            let _ = handle_request(stream, &authority, &base, move || cache.snapshot(root));
         }
     });
     Ok(Board { url, worker })
 }
 
-fn handle_request(mut stream: TcpStream, authority: &str, base: &str, data: impl FnOnce() -> Value) -> io::Result<()> {
+fn handle_request<'a>(mut stream: TcpStream, authority: &str, base: &str, data: impl FnOnce() -> io::Result<&'a [u8]>) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_millis(600)))?;
     stream.set_write_timeout(Some(Duration::from_millis(600)))?;
     let began = Instant::now();
@@ -329,14 +352,14 @@ fn handle_request(mut stream: TcpStream, authority: &str, base: &str, data: impl
         .all(|(_, value)| value.trim() == expected_origin)
         && !headers.iter().any(|(key, value)| key.eq_ignore_ascii_case("Sec-Fetch-Site") && value.trim() == "cross-site");
     let (code, kind, body) = match (method, path, host, origin_ok) {
-        (Some("GET"), Some(""), true, true) => ("200 OK", "text/html; charset=utf-8", include_bytes!("../../m1-view/loopback.html").to_vec()),
-        (Some("GET"), Some("loopback.mjs"), true, true) => ("200 OK", "text/javascript; charset=utf-8", include_bytes!("../../m1-view/loopback.mjs").to_vec()),
-        (Some("GET"), Some("loopback.css"), true, true) => ("200 OK", "text/css; charset=utf-8", include_bytes!("../../m1-view/loopback.css").to_vec()),
-        (Some("GET"), Some("api"), true, true) => ("200 OK", "application/json; charset=utf-8", serde_json::to_vec(&data()).map_err(io::Error::other)?),
-        _ => ("404 Not Found", "text/plain; charset=utf-8", b"Not found".to_vec()),
+        (Some("GET"), Some(""), true, true) => ("200 OK", "text/html; charset=utf-8", include_bytes!("../../m1-view/loopback.html").as_slice()),
+        (Some("GET"), Some("loopback.mjs"), true, true) => ("200 OK", "text/javascript; charset=utf-8", include_bytes!("../../m1-view/loopback.mjs").as_slice()),
+        (Some("GET"), Some("loopback.css"), true, true) => ("200 OK", "text/css; charset=utf-8", include_bytes!("../../m1-view/loopback.css").as_slice()),
+        (Some("GET"), Some("api"), true, true) => ("200 OK", "application/json; charset=utf-8", data()?),
+        _ => ("404 Not Found", "text/plain; charset=utf-8", b"Not found".as_slice()),
     };
     write!(stream, "HTTP/1.1 {code}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'\r\n\r\n", body.len())?;
-    stream.write_all(&body)
+    stream.write_all(body)
 }
 
 pub fn open_local_dashboard() -> Result<(), String> {

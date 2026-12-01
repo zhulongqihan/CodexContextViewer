@@ -6,7 +6,7 @@ $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'dev-paths.ps1')
 $source = $ccvSourceRoot
 $runtime = $ccvRunRoot
-$version = [version]'0.2.0'
+$version = [version](Get-Content -LiteralPath (Join-Path $source 'src-tauri/tauri.conf.json') -Raw | ConvertFrom-Json).version
 . (Join-Path $PSScriptRoot 'viewer-build-evidence.ps1')
 . (Join-Path $PSScriptRoot 'release\package\Viewer-Lifecycle.ps1')
 . (Join-Path $PSScriptRoot 'release\build-package.ps1')
@@ -51,7 +51,9 @@ function New-ReleaseFixture([string]$Name, [version]$Version, [string]$Channel, 
     if ($Name -eq 'prior') {
         $status = Get-ViewerChild $folder 'Status.ps1'
         $original = [IO.File]::ReadAllText($status).TrimEnd()
-        [IO.File]::WriteAllText($status, "$original | Add-Member -NotePropertyName controlProbe -NotePropertyValue 'prior-version' -PassThru`n", [Text.Encoding]::ASCII)
+        $probe = 'param([string]$InstallRoot)' + "`n" + '& {' + "`n" + $original + "`n" +
+            '} -InstallRoot $InstallRoot | Add-Member -NotePropertyName controlProbe -NotePropertyValue ''prior-version'' -PassThru'
+        [IO.File]::WriteAllText($status, $probe + "`n", [Text.UTF8Encoding]::new($true))
     }
     if ($FailActivation) {
         $failingFile = Get-ViewerChild $folder 'ccv-host.exe'
@@ -92,6 +94,9 @@ try {
             if ($signature.Status -notin @('Valid','NotSigned')) { throw "Invalid Authenticode status: $asset ($($signature.Status))" }
             $signing[$asset] = [string]$signature.Status
         }
+        $fileVersion = (Get-Item -LiteralPath (Get-ViewerChild $bundle 'ccv-host.exe')).VersionInfo.ProductVersion
+        if ($fileVersion -cne $version.ToString()) { throw 'The sealed executable version differs from the release tag.' }
+        $record.applicationVersion = $fileVersion
         $record.signing = @{ status = if (@($signing.Values | Where-Object { $_ -ne 'Valid' }).Count) { 'unavailable-unsigned' } else { 'verified' }; assets = $signing }
         $record.build
     }
@@ -105,28 +110,53 @@ try {
     }
 
     Invoke-ReleaseStage 'isolated-installed-runtime-windows-powershell' {
-        $prior = New-ReleaseFixture 'prior' ([version]'0.1.99') stable
-        $preview = New-ReleaseFixture 'preview' ([version]'0.2.1') preview
-        $failure = New-ReleaseFixture 'failure' ([version]'0.2.2') stable -FailActivation
+        $prior = New-ReleaseFixture 'prior' ([version]'0.2.0') stable
+        $preview = New-ReleaseFixture 'preview' ([version]::new($version.Major,$version.Minor,$version.Build + 1)) preview
+        $failure = New-ReleaseFixture 'failure' ([version]::new($version.Major,$version.Minor,$version.Build + 2)) stable -FailActivation
         $installRoot = Get-ViewerChild $attempt 'fixture\installation with spaces'
         $testReport = Get-ViewerChild $attempt 'fixture\installed-tests.json'
         $fixtureSpec = Get-ViewerChild $attempt 'fixture\spec.json'
+        $authenticPriorRoot = $null
+        if ($env:CCV_RELEASE_PRIOR_ARCHIVE -or $env:CCV_RELEASE_PRIOR_SHA256) {
+            if (!$env:CCV_RELEASE_PRIOR_ARCHIVE -or $env:CCV_RELEASE_PRIOR_SHA256 -cnotmatch '^[A-Fa-f0-9]{64}$') {
+                throw 'Set both CCV_RELEASE_PRIOR_ARCHIVE and the published CCV_RELEASE_PRIOR_SHA256.'
+            }
+            $previousZip = [IO.Path]::GetFullPath($env:CCV_RELEASE_PRIOR_ARCHIVE)
+            if (!$previousZip.StartsWith($runtime + [IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Place the trusted previous package in the Viewer runtime directory.'
+            }
+            Assert-ViewerPlain $previousZip
+            $authenticPriorRoot = Get-ViewerChild $attempt 'fixture\published-prior'
+            $archivePin = [IO.File]::Open($previousZip,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+            try {
+                if ($archivePin.Length -gt 400MB) { throw 'Published previous package exceeds the size limit.' }
+                $digest = (Get-FileHash -InputStream $archivePin -Algorithm SHA256).Hash
+                if ($digest -ine $env:CCV_RELEASE_PRIOR_SHA256) { throw 'Published previous package SHA256 mismatch.' }
+                Expand-Archive -LiteralPath $previousZip -DestinationPath $authenticPriorRoot
+            } finally { $archivePin.Dispose() }
+            $published = Get-ViewerPackage $authenticPriorRoot
+            if ([version]$published.metadata.version -ge $version) { throw 'The published package must precede the candidate.' }
+            $record.previousPackage = @{version=$published.metadata.version;sha256=$digest;id=$published.id}
+        }
         Write-ViewerJson $fixtureSpec @{
             installRoot = $installRoot; payload = $payload; result = $testReport; priorRoot = $prior.root;
             archive = $record.package.archive; sha256 = $record.package.sha256; headId = $record.package.id;
             previewArchive = $preview.archive; previewHash = $preview.hash; failureArchive = $failure.archive; failureHash = $failure.hash; failureId = $failure.id;
-            executableSha256 = $record.build.executableSha256
+            executableSha256 = $record.build.executableSha256; authenticPriorRoot = $authenticPriorRoot
         }
         $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $log = Get-ViewerChild $attempt 'fixture\installed-tests.log'
         $saved = Use-ViewerDevEnvironment @{ TEMP=$attempt; TMP=$attempt; CCV_DISABLE_ROLLOUTS='1'; CCV_TEST_CODEX_HOME=$null }
         try {
-            & $windowsPowerShell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $source 'scripts\release\verify-installed.ps1') -Spec $fixtureSpec *> $log
+            & $windowsPowerShell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $source 'scripts\release\verify-installed.ps1') -Spec $fixtureSpec *> $log
             $code = $LASTEXITCODE
         } finally { Restore-ViewerDevEnvironment $saved }
         $record.installed = Read-ViewerJson $testReport
         if ($code -ne 0 -or $record.installed.status -cne 'passed') { throw "Installed fixture failed: $($record.installed.error). See $testReport and $log." }
-        @{ report = $testReport; stages = $record.installed.stages.PSObject.Properties.Count; installPathHasSpaces = $true }
+        if ($authenticPriorRoot -and $record.installed.stages.'published-prior-upgrade-and-rollback'.status -cne 'passed') {
+            throw 'The authenticated prior package did not complete its upgrade and rollback fixture.'
+        }
+        @{ report = $testReport; stages = @($record.installed.stages.PSObject.Properties).Count; installPathHasSpaces = $true; publishedPriorTested = [bool]$authenticPriorRoot }
     }
 
     Invoke-ReleaseStage 'production-and-compatibility-boundary' {

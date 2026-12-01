@@ -1,5 +1,6 @@
 import {rolloutKey, rolloutLabel} from "./workbench-labels.mjs";
 import {requestSelection} from "./panel.mjs";
+import {compactTokens, precisionReading, usdReading} from "./readings.mjs";
 
 export const pills = [
   ["user","countsUser","anatomy"], ["files","countsFiles","files"], ["tools","countsTools","anatomy"],
@@ -22,15 +23,14 @@ export function formatters(locale) {
   const quantities = new Intl.NumberFormat(locale,{maximumFractionDigits:1});
   const decimals = new Intl.NumberFormat(locale,{maximumFractionDigits:2});
   const rates = new Intl.NumberFormat(locale,{style:"currency",currency:"USD",maximumFractionDigits:12});
-  const displayCurrency = new Intl.NumberFormat(locale,{style:"currency",currency:"USD",currencyDisplay:"narrowSymbol",minimumFractionDigits:2,maximumFractionDigits:2});
   const date = new Intl.DateTimeFormat(locale,{month:"short",day:"numeric",hour:"2-digit",minute:"2-digit",second:"2-digit"});
   return {
     num: value => number(value) ? quantities.format(value) : "—",
     money: value => number(value) ? rates.format(value) : "—",
+    usd: (value, compact) => usdReading(value,locale,compact),
     pct: value => number(value) ? "" + decimals.format(value) + "%" : "—",
     ms: value => number(value) ? decimals.format(value >= 1000 ? value / 1000 : value) + (value >= 1000 ? " s" : " ms") : "—",
     rate: value => number(value) ? decimals.format(value) + " tok/s" : "—",
-    shortMoney: value => number(value) ? (value > 0 && value < .01 ? "<" + displayCurrency.format(.01) : displayCurrency.format(value)) : "—",
     compact: value => number(value) ? Math.abs(value) >= 1e6 ? quantities.format(value / 1e6) + "M" : Math.abs(value) >= 1000 ? quantities.format(value / 1000) + "K" : quantities.format(value) : "—",
     bytes: value => number(value) ? value >= 1024 ** 2 ? quantities.format(value / 1024 ** 2) + " MiB" : value >= 1024 ? quantities.format(value / 1024) + " KiB" : quantities.format(value) + " B" : "—",
     time: value => {
@@ -45,9 +45,11 @@ const diagFor = snapshot => snapshot.diagnostics ?? snapshot.identity?.diagnosti
 
 const categoryName = rolloutLabel;
 const eventLabel = (row,t) => row.tool && row.label === row.tool ? row.tool : rolloutLabel(row.label ?? row.category,t);
+const numericColumns = new Set(["estimated","total","apiCost","savings","consumed","output"]);
 function outputRows(rows, names, render, t) {
   if (!rows.length) return `<p class="wb-empty">${escape(t("noMatch"))}</p>`;
-  return `<div class="wb-table-wrap"><table><thead><tr>${names.map(name => `<th scope="col">${escape(t(name))}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr${itemKey(row) ? ` data-key="row-${escape(itemKey(row))}"` : ""}>${render(row).map((cell,index) => `<td data-label="${escape(t(names[index]))}">${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+  const columns = names.map(name => ({label:escape(t(name)), numeric:numericColumns.has(name) ? " data-numeric" : ""}));
+  return `<div class="wb-table-wrap"><table><thead><tr>${columns.map(({label,numeric}) => `<th scope="col"${numeric}>${label}</th>`).join("")}</tr></thead><tbody>${rows.map(row => `<tr${itemKey(row) ? ` data-key="row-${escape(itemKey(row))}"` : ""}>${render(row).map((cell,index) => `<td data-label="${columns[index].label}"${columns[index].numeric}>${cell}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
 }
 function select(t,key,filter,choices,chosen) {
   return `<label><span>${escape(t(key))}</span><select data-filter="${escape(filter)}">${choices.map(([id,label]) => `<option value="${escape(id)}"${String(id) === String(chosen) ? " selected" : ""}>${escape(label)}</option>`).join("")}</select></label>`;
@@ -72,9 +74,10 @@ function jumpButton(t,target,value,label) {
   return `<button class="wb-inline" type="button" data-action="jump" data-target="${target}" data-value="${escape(value)}">${escape(t(label))}</button>`;
 }
 const reported = (value,formatted,t) => number(value) ? formatted : t("notReported");
-function price(value,f,t,unknown="notReported") {
-  return number(value) ? `<span class="wb-amount" title="${escape(f.money(value))}">${escape(f.shortMoney(value))}</span>` : `<span class="wb-tag is-muted">${escape(t(unknown))}</span>`;
+function price(value,f,t,unknown="notReported",compact=true) {
+  return number(value) ? f.usd(value,compact) : `<span class="wb-tag is-muted">${escape(t(unknown))}</span>`;
 }
+const tokenReading = (value,f,t) => number(value) ? `<span class="ccv-value">${f.num(value)}</span>` : escape(t("notReported"));
 function activityList(rows,rowMarkup,t) {
   return rows.length ? `<ul class="wb-activity-list">${rows.map(rowMarkup).join("")}</ul>` : `<p class="wb-empty">${escape(t("noMatch"))}</p>`;
 }
@@ -98,8 +101,9 @@ function overview(snapshot, d, u, t, f) {
   const consumed = u.contextTokens;
   const limit = u.contextWindow;
   const hasRatio = number(consumed) && number(limit) && limit > 0;
-  const left = hasRatio ? sentence(t,"contextLeft",{n:f.compact(Math.max(0,limit-consumed))}) : t("notReported");
-  return `<div class="wb-overview-summary"><div class="wb-headline-metric"><span>${escape(t("contextLabel"))}</span><strong>${hasRatio ? f.pct(consumed / limit * 100) : escape(t("notReported"))}</strong><span>${escape(left)}</span>
+  const remaining = Math.max(0, limit-consumed);
+  const left = hasRatio ? precisionReading(sentence(t,"contextLeft",{n:compactTokens(remaining)}),sentence(t,"contextLeft",{n:f.num(remaining)})) : escape(t("notReported"));
+  return `<div class="wb-overview-summary"><div class="wb-headline-metric"><span>${escape(t("contextLabel"))}</span><strong>${hasRatio ? f.pct(consumed / limit * 100) : escape(t("notReported"))}</strong><div>${left}</div>
     ${hasRatio ? `<progress value="${Math.min(consumed,limit)}" max="${limit}" aria-label="${escape(t("consumed"))}"></progress>` : ""}</div>
     ${metrics(t,[["consumed",hasRatio ? `${f.num(consumed)} / ${f.num(limit)}` : reported(consumed,f.num(consumed),t)],["sessionTotal",reported(u.totalTokens,f.num(u.totalTokens) + " Token",t)],["sampling",f.time(u.sampledAt ?? snapshot.sampledAt)]])}</div>
     <div class="wb-pills">${pills.map(([key,label,target]) =>
@@ -117,7 +121,7 @@ function efficiency(a,d,t,f) {
   const withWait = s.basis === "client-observed-turn" || s.basis === "logged-turn-duration";
   const comparable = samples.filter(row => number(row.tokensPerSecond) && row.basis === s.basis && row.scope === s.scope && row.model === s.model).length;
   const label = s.basis === "reported-rate" ? t("reportedRate") : t("averageLatest");
-  return `<div class="wb-card-lead"><span>${escape(label)}</span><strong>${escape(reported(s.tokensPerSecond,f.rate(s.tokensPerSecond),t))}</strong>${number(s.tokensPerSecond) && withWait ? `<small>${escape(t("waitIncluded"))}</small>` : ""}</div>`
+  return `<div class="wb-card-lead"><span>${escape(label)}</span><strong${number(s.tokensPerSecond) ? ' class="ccv-value"' : ""}>${escape(reported(s.tokensPerSecond,f.rate(s.tokensPerSecond),t))}</strong>${number(s.tokensPerSecond) && withWait ? `<small>${escape(t("waitIncluded"))}</small>` : ""}</div>`
     + metrics(t,[["ttft",f.ms(s.timeToFirstTokenMs)],["duration",f.ms(s.latencyMs ?? s.durationMs)],["model",s.model ?? a.model ?? t("notReported")]])
     + (s.basis && names[s.basis] ? definition(t,[["basis",t(names[s.basis])],["sampleCount",f.num(comparable)]]) : "");
 }
@@ -274,7 +278,7 @@ function usage(a,d,t,f) {
     return `<section class="wb-workload" data-key="${key}">
       <h3>${escape(t(key))}</h3>${caption ? `<p>${escape(caption)}</p>` : ""}
       ${metrics(t,[["input",reported(row.inputTokens,f.num(row.inputTokens),t)],["cachedPart",reported(row.cachedInputTokens,f.num(row.cachedInputTokens),t)],["output",reported(row.outputTokens,f.num(row.outputTokens),t)],["tokenSum",reported(row.totalTokens,f.num(row.totalTokens),t)]])}
-      <p class="wb-cost-line"><span>${escape(t("apiCost"))}</span>${price(row.estimatedUsd,f,t,unknown)}${costNote ? `<small>${escape(costNote)}</small>` : ""}</p></section>`;
+      <div class="wb-cost-line"><span>${escape(t("apiCost"))}</span>${price(row.estimatedUsd,f,t,unknown)}${costNote ? `<small>${escape(costNote)}</small>` : ""}</div></section>`;
   };
   const observed = d.usageScopes ?? {};
   const request = latest;
@@ -313,9 +317,9 @@ function requestCost(a,filters,t,f) {
     + (a.requestsTruncated ? `<p class="wb-hint">${escape(t("costCoverage"))}</p>` : "")
     + outputRows(rows.slice(page.from,page.from+6),["request","tokenDetail","total","apiCost","savings"],row => [
       `<strong class="wb-model-name" title="${escape(row.model ?? t("notReported"))}">${escape(row.model ?? t("notReported"))}</strong><small>${escape(f.time(row.at))} ${turnButton(t,row)}</small>`,
-      `<span class="wb-token-columns">${["inputTokens","cachedInputTokens","outputTokens"].map(key=>escape(reported(row[key],f.num(row[key]),t))).join(" / ")}</span>`,
-      escape(reported(row.totalTokens,f.num(row.totalTokens),t)), price(row.estimatedUsd,f,t,missingPrice(row)),
-      price(row.cacheSavingsUsd,f,t,missingPrice(row)),
+      `<span class="wb-token-columns">${["inputTokens","cachedInputTokens","outputTokens"].map(key=>tokenReading(row[key],f,t)).join(" / ")}</span>`,
+      tokenReading(row.totalTokens,f,t), price(row.estimatedUsd,f,t,missingPrice(row),false),
+      price(row.cacheSavingsUsd,f,t,missingPrice(row),false),
     ],t) + page.controls;
 }
 
@@ -333,7 +337,7 @@ function requestLedger(a, filters, t, f) {
     + outputRows(rows.slice(page.from,page.from+10),["request","status","total","apiCost"],row => [
       `<div class="wb-request-heading"><strong class="wb-model-name" title="${escape(row.model??t("notReported"))}">${escape(row.model??t("notReported"))}</strong><time>${escape(f.time(row.at))}</time></div>`,
       escape(row.status?categoryName(row.status,t):t("notReported")),
-      escape(reported(row.totalTokens,f.num(row.totalTokens),t)),price(row.estimatedUsd,f,t,missingPrice(row)),
+      tokenReading(row.totalTokens,f,t),price(row.estimatedUsd,f,t,missingPrice(row),false),
     ],t)
     + page.controls;
 }

@@ -24,7 +24,7 @@ assert.equal(moveItem(a.order,"trend","overview")[0].id,"trend");
 const moduleLoader=createRequire(import.meta.url);
 const {chromium}=moduleLoader(modulePath);
 const assets=fileURLToPath(new URL("../../m1-view/",import.meta.url));
-const allowed=new Set(["workbench.html","workbench.mjs","workbench.css","workbench-layout.mjs","workbench-cards.mjs","workbench-labels.mjs","analytics.mjs","analytics.css","daily.css","surfaces.mjs","connection.mjs","quotas.mjs","live-dom.mjs","panel.mjs","m4-settings.mjs","m4-labels.mjs","m4-settings.css"]);
+const allowed=new Set(["workbench.html","workbench.mjs","workbench.css","workbench-layout.mjs","workbench-cards.mjs","workbench-labels.mjs","analytics.mjs","analytics.css","daily.css","surfaces.mjs","connection.mjs","quotas.mjs","live-dom.mjs","readings.mjs","panel.mjs","m4-settings.mjs","m4-labels.mjs","m4-settings.css"]);
 const mime={html:"text/html; charset=utf-8",mjs:"application/javascript; charset=utf-8",css:"text/css; charset=utf-8"};
 const host=http.createServer(async(request,response)=>{
   const file=new URL(request.url,"http://127.0.0.1").pathname.slice(1)||"workbench.html";
@@ -177,13 +177,18 @@ try {
   assert.match(await cost.locator(".wb-pager").innerText(),/2 \/ 2/);
   await cost.getByRole("button",{name:"上一页"}).click();
   assert.match(await cost.innerText(),/\$0\.53/);
+  const costPrecision = cost.locator('.wb-metrics details').filter({hasText:'$0.53'});
+  await costPrecision.locator('summary').press('Enter');
+  assert.match(await costPrecision.innerText(),/0\.5321/);
+  await costPrecision.locator('summary').press('Enter');
+  assert.match(await page.locator('#wb-module-overview').innerText(),/156K/);
   await cost.locator('[data-filter="costPrice"]').selectOption("missing");
   assert.match(await cost.locator("tbody").innerText(),/缺费率/);
   await cost.locator('[data-filter="costPrice"]').selectOption("");
   assert.match(await cost.locator("th").allTextContents().then(values=>values.join("|")),/输入／缓存／输出/);
   await cost.getByRole("button",{name:"下一页"}).click();
   assert.match(await cost.locator("tbody").innerText(),/2,220 \/ 620 \/ 580/);
-  assert.match(await cost.locator("tbody").innerText(),/\$0\.00/);
+  assert.match(await cost.locator("tbody").innerText(),/USD\s0\.00/);
   await cost.getByRole("button",{name:"上一页"}).click();
   await screenshot(page,"02-CTX-25费用与缓存",cost);
 
@@ -315,6 +320,8 @@ try {
   assert.equal(await side.locator(".wb-nav > button").count(),3);
   await side.locator('[data-action="side-requests"]').click();
   await side.locator(".wb-handoff .wb-table-wrap").waitFor();
+  assert.equal(await side.locator(".wb-handoff td .ccv-value").evaluateAll(nodes => nodes.length > 0 &&
+    nodes.every(node => getComputedStyle(node).whiteSpace === 'nowrap')),true);
   const sideImage=path.join(output,"P1-伴生窄栏484.png");
   await side.screenshot({path:sideImage,animations:"disabled"});
   artifacts["P1-伴生窄栏484"]=sideImage;

@@ -850,6 +850,10 @@ impl Collector {
         activity::local_analytics(self.sessions(), self.coverage_complete(), false)
     }
 
+    pub fn dashboard_analytics(&self) -> Value {
+        activity::dashboard_analytics(self.sessions(), self.coverage_complete())
+    }
+
     pub fn workbench_analytics(&self) -> Value {
         activity::local_analytics(self.sessions(), self.coverage_complete(), true)
     }

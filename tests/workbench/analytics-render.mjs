@@ -57,7 +57,7 @@ window.showRoute=(route,state,extra={})=>{
   controller?.dispose();
   root.replaceChildren();
   if(extra.theme) document.documentElement.dataset.theme=extra.theme;
-  const payload=extra.long?{...data,days:[...data.days.filter(row=>![window.dayLabel(Date.now()-86400000),window.dayLabel(Date.now()-86400000*2)].includes(row.date)),{date:window.dayLabel(Date.now()-86400000),totals:{totalTokens:0,inputTokens:0,outputTokens:0,cachedInputTokens:0,requests:1}},...Array.from({length:10},(_,i)=>{
+  const payload=extra.long?{...data,days:[...data.days.filter(row=>![1,2,3].some(ago=>window.dayLabel(Date.now()-86400000*ago)===row.date)),{date:window.dayLabel(Date.now()-86400000),totals:{totalTokens:0,inputTokens:0,outputTokens:0,cachedInputTokens:0,requests:1}},{date:window.dayLabel(Date.now()-86400000*3),totals:{requests:1}},...Array.from({length:10},(_,i)=>{
     const total=i===0?(extra.extreme?900000000000:1250000):28000+i*14000;
     return {date:window.dayLabel(Date.now()),model:i===0?'demo-model-extended-context-balanced-profile-v2':'demo-model-variant-'+i,totals:{totalTokens:total,inputTokens:total*.8,outputTokens:total*.2,cachedInputTokens:total*.28,requests:i+1}};
   })]}:
@@ -123,6 +123,10 @@ try {
   assert.equal(await page.locator('.m3a-heat-day').count(),30);
   assert.equal(await page.locator('.m3a-heat-day[data-status="zero"]').count(),1);
   assert.equal(await page.locator('.m3a-heat-day[data-status="empty"]').count(),1);
+  assert.equal(await page.locator('.m3a-heat-day[data-status="missing"]').count(),1);
+  assert.equal(await page.locator('.m3a-heat-key [data-status="missing"]').count(),1);
+  assert.equal(await page.locator('.m3a-dist progress').evaluateAll(bars =>
+    new Set(bars.map(bar=>bar.getBoundingClientRect().left)).size),1);
   assert.ok(await page.locator('[data-month]').count()>0);
   await page.locator('[data-state="cache"]').uncheck();
   assert.equal(await page.locator('.m3a-heat-day').count()>7,true);

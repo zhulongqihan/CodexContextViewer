@@ -2318,6 +2318,8 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
     let orb_tracking = Arc::new(AtomicBool::new(false));
     let collection_path = (options.mode == Mode::Daily).then(|| options.root.join("viewer-collection-state.tmp"));
     let collection_on_exit = collection_path.clone();
+    let follow_path = (options.mode == Mode::Daily).then(|| options.root.join("viewer-follow-state.tmp"));
+    let follow_on_exit = follow_path.clone();
     let shutdown = Arc::new(AtomicBool::new(false));
     let setup_shutdown = shutdown.clone();
     let integration_targets = match &options.scope {
@@ -2432,6 +2434,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
                     if let Some(path) = gate_stop {
                         let began = Instant::now();
                         let mut marker = None;
+                        let mut follow_marker = None;
                         let mut health_seen = None;
                         while deadline.is_none_or(|ms| began.elapsed() < Duration::from_millis(ms)) && !path.is_file() {
                             if setup_shutdown.load(Ordering::Acquire) { return; }
@@ -2451,8 +2454,27 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
                                         Some("paused") => "paused",
                                         _ => "unavailable",
                                     };
-                                    if marker != Some(status) && crate::no_reparse(path).is_ok() && std::fs::write(path, status).is_ok() {
+                                    if marker != Some(status) && crate::m3_cli::atomic_text(path, status).is_ok() {
                                         marker = Some(status);
+                                    }
+                                    if let Some(path) = &follow_path {
+                                        let state = handle.state::<Shared>();
+                                        let host_available = state.session.lock().unwrap().slots.values().any(|slot| slot.usable.is_some());
+                                        let follow = match status {
+                                            "paused" => "paused",
+                                            _ if !host_available => "waiting",
+                                            "unavailable" => "unavailable",
+                                            _ => "following",
+                                        };
+                                        if follow_marker != Some(follow) && crate::m3_cli::atomic_text(path, follow).is_ok() {
+                                            follow_marker = Some(follow);
+                                        }
+                                    }
+                                    if setup_shutdown.load(Ordering::Acquire) {
+                                        for status_path in [collection_path.as_ref(),follow_path.as_ref()].into_iter().flatten() {
+                                            if crate::no_reparse(status_path).is_ok() { let _ = std::fs::remove_file(status_path); }
+                                        }
+                                        return;
                                     }
                                 }
                             }
@@ -2470,7 +2492,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
     app.run(move |handle, event| {
         if matches!(event, RunEvent::Exit) {
             shutdown.store(true, Ordering::Release);
-            if let Some(path) = &collection_on_exit {
+            for path in [collection_on_exit.as_ref(),follow_on_exit.as_ref()].into_iter().flatten() {
                 if crate::no_reparse(path).is_ok() { let _ = std::fs::remove_file(path); }
             }
             let released = watcher.lock().unwrap().take().map_or(true, |mut watch| watch.stop());

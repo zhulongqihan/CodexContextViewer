@@ -156,7 +156,7 @@ function lineChart(rows, range, t, number, unit) {
     });
     return `${segments.filter(part=>part.length>1).map(part=>`<polyline fill="none" stroke="${color}" stroke-width="2" points="${part.join(' ')}"/>`).join('')}${row.points.map(([day,value])=>`<circle cx="${x(day)}" cy="${y(value)}" r="3" fill="${color}"><title>${esc(`${row.model} · ${dayText(day)} · ${number(value,2)} ${unit}`)}</title></circle>`).join('')}`;
   }).join('');
-  return `<figure class="m3a-chart"><svg viewBox="0 0 690 202" role="img" aria-label="${t('trend')}">${axis}${tracks}<text x="58" y="193">${dayText(first)}</text><text x="668" y="193" text-anchor="end">${dayText(last)}</text></svg><figcaption>${rows.map((row,i)=>`<span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="${LINE_COLORS[i%LINE_COLORS.length]}"/></svg>${esc(row.model)}</span>`).join('')}</figcaption></figure>`;
+  return `<figure class="m3a-chart"><svg viewBox="0 0 690 202" role="img" aria-label="${t('trend')}">${axis}${tracks}<text x="58" y="193">${dayText(first)}</text><text x="668" y="193" text-anchor="end">${dayText(last)}</text></svg><figcaption>${rows.map((row,i)=>`<span><svg width="12" height="12" viewBox="0 0 12 12" aria-hidden="true"><circle cx="6" cy="6" r="4" fill="${LINE_COLORS[i%LINE_COLORS.length]}"/></svg><span>${esc(row.model)}</span></span>`).join('')}</figcaption></figure>`;
 }
 
 export function mountAnalytics(root, options = {}) {
@@ -261,8 +261,8 @@ export function mountAnalytics(root, options = {}) {
     }).join('');
     return `<section data-key="heatmap"><header><h3>${t('heat')}</h3><span class="m3a-note">${dayText(start)} – ${dayText(range[1])} · ${t('localDays')}</span></header><div class="m3a-controls">${s('heatPeriod',t('period'),['30d','daily','weekly','monthly','year','all'])}${button('heat-prev',t('prev'))}${button('heat-next',t('next'),state.heatOffset>=0)}</div>
       <div class="m3a-heat-panel"><div><div class="m3a-heat-wrap"><div class="m3a-heat">${monthLabels}${grid}</div></div>
-      <div class="m3a-heat-key"><span><i data-status="empty"></i>${t('noRecord')}</span><span><i data-status="zero" style="--day-color:${palette[0]}"></i>${t('activityZero')}</span>
-        <span>${t('low')} ${palette.slice(1).map(color=>`<i data-status="observed" style="--day-color:${color}"></i>`).join('')} ${t('high')}</span></div></div>
+      <div class="m3a-heat-key"><span><i data-status="empty" aria-hidden="true"></i>${t('noRecord')}</span><span><i data-status="missing" aria-hidden="true"></i>${t('notReported')}</span><span><i data-status="zero" style="--day-color:${palette[0]}" aria-hidden="true"></i>${t('activityZero')}</span>
+        <span>${t('low')} ${palette.slice(1).map(color=>`<i data-status="observed" style="--day-color:${color}" aria-hidden="true"></i>`).join('')} ${t('high')}</span></div></div>
       <dl class="m3a-metrics"><div><dt>${t('date')}</dt><dd>${dayText(state.selectedDay ?? range[1])}</dd></div>${[['total','total'],['input','input'],['output','output'],['cache','cached']].map(([key,label])=>`<div><dt>${t(label)}</dt><dd>${!item ? t('noRecord') : finite(item[key]) ? num(item[key]) : t('notReported')}</dd></div>`).join('')}</dl></div>
       <details class="m3a-palette"><summary>${t('palette')}</summary><form data-form="palette"><div class="m3a-controls">${palette.map((value,index)=>field(`${t('level')} ${index+1}`,`color${index}`,value,'color',`data-color-index="${index}"`)+button(`color-${index}`,`${t('reset')} ${index+1}`)).join('')}</div><div class="m3a-controls"><button type="submit">${t('saveColors')}</button>${button('palette-reset',t('resetColors'))}</div></form></details></section>`;
   }

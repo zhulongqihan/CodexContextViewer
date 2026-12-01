@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $ViewerProduct = 'local.ccv.context-viewer'
 $ViewerBinaries = @('ccv-host.exe', 'ContextViewer.Identity.exe', 'ContextViewer.Identity.Native.dll')
@@ -6,6 +6,36 @@ $ViewerCommands = @('Start', 'Stop', 'Status', 'Rollback', 'Update', 'AutoStart'
 $ViewerControls = @('Viewer-Lifecycle.ps1', 'Viewer-Dispatch.ps1') + @($ViewerCommands | ForEach-Object { "$_.ps1"; "$_.cmd" })
 $ViewerVersionFiles = $ViewerBinaries + @('Release-Notes.md', 'User-Guide.md', 'Third-Party-Notices.txt', 'build.json') + $ViewerControls
 $ViewerPackageFiles = $ViewerVersionFiles + @('Install.ps1', 'Install.cmd')
+
+function Get-ViewerWebViewRuntime {
+    $client = 'Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+    $machine = if ([Environment]::Is64BitProcess) { "HKLM:\SOFTWARE\WOW6432Node\$client" } else { "HKLM:\SOFTWARE\$client" }
+    foreach ($key in @($machine, "HKCU:\SOFTWARE\$client")) {
+        $value = (Get-ItemProperty -LiteralPath $key -Name 'pv' -ErrorAction SilentlyContinue).pv
+        $version = $null
+        if ([version]::TryParse($value, [ref]$version) -and $version -gt [version]'0.0.0.0') { return $version.ToString() }
+    }
+}
+
+function Test-ViewerExplorerLaunch([string]$Command) {
+    if ($Host.Name -cne 'ConsoleHost' -or ![Environment]::UserInteractive -or [Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return $false }
+    try {
+        $self = Get-CimInstance Win32_Process -Filter "ProcessId=$PID"
+        if (!$self) { return $false }
+        $cmd = Get-CimInstance Win32_Process -Filter "ProcessId=$($self.ParentProcessId)"
+        if (!$cmd -or $cmd.Name -ine 'cmd.exe' -or $cmd.SessionId -ne $self.SessionId) { return $false }
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($cmd.ParentProcessId)"
+        $launcher = '(?i)(?:^|[\s\\"])' + [regex]::Escape("$Command.cmd") + '(?:[\s"]|$)'
+        [bool]($parent -and $parent.Name -ieq 'explorer.exe' -and $parent.SessionId -eq $self.SessionId -and
+            $parent.CreationDate -le $cmd.CreationDate -and $cmd.CreationDate -le $self.CreationDate -and
+            $cmd.CommandLine -match '(?i)(?:^|\s)/c(?:\s|")' -and $cmd.CommandLine -match $launcher)
+    } catch { $false }
+}
+
+function Wait-ViewerConsole {
+    Write-Host '按任意键关闭此窗口。'
+    [void][Console]::ReadKey($true)
+}
 
 function Assert-ViewerPlain([string]$Path) {
     for ($node = [IO.Path]::GetFullPath($Path); $node; $node = Split-Path -LiteralPath $node) {
@@ -179,10 +209,24 @@ function Get-ViewerStatus([string]$Root) {
     $state = Read-ViewerState $Root
     $instance = Get-ViewerRun $Root
     $readiness = if ($instance) { Get-ViewerChild $instance.run 'webview-ready.tmp' }
+    $version = if ($state) { (Get-ViewerVersion $Root $state.active).metadata.version }
+    $follow = 'stopped'
+    if ($instance -and $instance.mode -ceq 'Standalone') { $follow = 'not-applicable' }
+    if ($instance -and $instance.mode -ceq 'Daily') {
+        $follow = 'unavailable'
+        $marker = Get-ViewerChild $instance.run 'viewer-follow-state.tmp'
+        try {
+            if ([IO.File]::Exists($marker) -and [IO.FileInfo]::new($marker).Length -le 64) {
+                $markerValue = [IO.File]::ReadAllText($marker).Trim()
+                if ($markerValue -cin @('waiting', 'following', 'paused', 'unavailable')) { $follow = $markerValue }
+            }
+        } catch [IO.IOException] { }
+    }
     [pscustomobject]@{
         installed = [bool]$state; running = [bool]$instance; ready = [bool]($readiness -and (Test-Path -LiteralPath $readiness -PathType Leaf))
         pid = $instance.process.Id; active = $state.active; previous = $state.previous
         channel = $state.channel; executable = $instance.executable; run = $instance.run
+        version = $version; follow = $follow
     }
 }
 
@@ -209,8 +253,8 @@ function Start-Viewer([string]$Root, [string]$Id, [string]$Mode) {
     if ($Mode -cnotmatch '^(Daily|Standalone)$') { throw 'Invalid Viewer start mode.' }
     $existing = Get-ViewerRun $Root
     if ($existing) {
-        if ($existing.id -ceq $Id -and (Test-Path -LiteralPath (Get-ViewerChild $existing.run 'webview-ready.tmp') -PathType Leaf)) {
-            if ($existing.mode -ceq 'Daily' -and $Mode -ceq 'Daily') {
+        if ($existing.id -ceq $Id -and $existing.mode -ceq $Mode -and (Test-Path -LiteralPath (Get-ViewerChild $existing.run 'webview-ready.tmp') -PathType Leaf)) {
+            if ($Mode -ceq 'Daily') {
                 [IO.File]::WriteAllText((Get-ViewerChild $existing.run 'gate-show.tmp'), 'show')
             }
             return
@@ -392,20 +436,29 @@ function Save-ViewerUpdateCheck([string]$Root) {
     Write-ViewerUpdateSummary $Root $check
 }
 
-function Set-ViewerAutoStart([string]$Root, [bool]$Enabled, [switch]$IgnoreOther) {
+function Get-ViewerAutoStart([string]$Root) {
     $start = Get-ViewerChild $Root 'Start.ps1'
     $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
     $name = 'CodexContextViewer'
     $command = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $start + '"'
     $prior = (Get-ItemProperty -LiteralPath $registry -Name $name -ErrorAction SilentlyContinue).$name
-    if ($prior -and $prior -cne $command) {
+    [pscustomobject]@{ enabled = ($prior -ieq $command); ownedByAnother = [bool]($prior -and $prior -ine $command); scope = 'current-user' }
+}
+
+function Set-ViewerAutoStart([string]$Root, [bool]$Enabled, [switch]$IgnoreOther) {
+    $state = Get-ViewerAutoStart $Root
+    if ($state.ownedByAnother) {
         if ($IgnoreOther) { return }
         throw 'A different Viewer installation owns the startup entry.'
     }
-    if ($Enabled -and !$prior) {
+    $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+    $name = 'CodexContextViewer'
+    if ($Enabled -and !$state.enabled) {
+        $start = Get-ViewerChild $Root 'Start.ps1'
+        $command = 'powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File "' + $start + '"'
         if (!(Test-Path -LiteralPath $registry)) { New-Item -Path $registry -Force | Out-Null }
         New-ItemProperty -LiteralPath $registry -Name $name -PropertyType String -Value $command | Out-Null
     }
-    if (!$Enabled -and $prior) { Remove-ItemProperty -LiteralPath $registry -Name $name }
-    [pscustomobject]@{ enabled = $Enabled; scope = 'current-user' }
+    if (!$Enabled -and $state.enabled) { Remove-ItemProperty -LiteralPath $registry -Name $name }
+    Get-ViewerAutoStart $Root
 }

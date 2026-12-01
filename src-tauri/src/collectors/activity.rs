@@ -1033,6 +1033,39 @@ pub(super) fn ledger_snapshot<'a>(
     })
 }
 
+pub(super) fn dashboard_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnapshot>, catalog_complete: bool) -> Value {
+    let mut days = BTreeMap::<&str, Totals>::new();
+    let mut archive = Vec::new();
+    let mut totals = Totals::default();
+    for session in sessions {
+        let data = &session.activity;
+        for ((date, _), observed) in &data.day_totals {
+            days.entry(date).or_default().add(observed);
+        }
+        totals.add(&data.totals);
+        if data.sampled_at.is_some() {
+            archive.push(session);
+        }
+    }
+    archive.sort_by(|left, right| compare_at(right.activity.sampled_at.as_deref(), left.activity.sampled_at.as_deref())
+        .then_with(|| left.thread_id.cmp(&right.thread_id)));
+    let usage = |totals: &Totals| json!({
+        "requests": totals.requests,
+        "inputTokens": totals.tokens.input_tokens,
+        "cachedInputTokens": totals.tokens.cached_input_tokens,
+        "outputTokens": totals.tokens.output_tokens,
+        "totalTokens": totals.tokens.total_tokens,
+    });
+    let days = days.into_iter().map(|(date, totals)| json!({"date":date, "totals":usage(&totals)})).collect::<Vec<_>>();
+    let sessions = archive.into_iter().map(|session| {
+        let data = &session.activity;
+        json!({"project":session.project_label(), "sampledAt":data.sampled_at, "model":data.model,
+            "source":data.session_source, "totals":{"totalTokens":data.totals.tokens.total_tokens}})
+    }).collect::<Vec<_>>();
+    json!({"source":"rollout", "coverage":if catalog_complete {"complete"} else {"partial"},
+        "dateBasis":"utc-rollout", "days":days, "sessions":sessions, "totals":usage(&totals)})
+}
+
 pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnapshot>, catalog_complete: bool, local: bool) -> Value {
     const MAX_SPEED_ROWS: usize = 24_000;
     const MAX_ARCHIVE_ROWS: usize = 2_000;

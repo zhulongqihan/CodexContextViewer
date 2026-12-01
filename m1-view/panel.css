@@ -132,8 +132,9 @@
 .m2-overview > :nth-child(2n) { border-inline-start: 1px solid var(--line); }
 .m2-overview > :nth-child(n+3) { border-block-start: 1px solid var(--line); }
 .m2-overview dt { color: var(--muted); font-size: 12px; font-weight: 560; }
-.m2-panel .m2-overview dd { font-size: 23px; line-height: 1.25; font-weight: 660; margin: 4px 0 2px; overflow-wrap: anywhere; }
-.m2-overview dd span { font-size: 12px; color: var(--muted); font-weight: 570; white-space: nowrap; }
+.m2-panel .m2-overview dd { font-size: 23px; line-height: 1.25; font-weight: 660; margin: 4px 0 2px; }
+.m2-overview .m2-unit { font-size: 12px; color: var(--muted); font-weight: 570; white-space: nowrap; }
+.m2-context-remainder { color: var(--muted); font-size: 12px; }
 .m2-panel .m2-overview .is-stale { color: var(--amber); font-size: 16px; margin-top: 7px; }
 .m2-overview small { display: block; color: var(--muted); font-size: 11px; }
 .m2-overview small:empty { display: none; }
@@ -160,6 +161,7 @@
 .m2-context-ring { flex: 0 0 auto; width: 53px; height: 53px; color: var(--line); }
 .m2-context-arc, .m2-context-question { color: var(--indigo); }
 .m2-panel .m2-metric-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0; margin: 0; background: var(--quiet); border-radius: 9px; }
+.m2-panel .m2-metric-row.cost { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .m2-metric { min-width: 0; padding: 9px 10px; }
 .m2-metric + .m2-metric { border-left: 1px solid var(--line); }
 .m2-metric dt, .m2-metric small { color: var(--muted); font-size: 11px; }
@@ -225,7 +227,7 @@
 .m2-record-title strong { min-width: 0; overflow-wrap: anywhere; }
 .m2-record-title > span { color: var(--muted); font-size: 11px; flex: 0 0 auto; }
 .m2-record-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; color: var(--muted); font-size: 11px; }
-.m2-record-summary > strong { margin-left: auto; color: var(--ink); font-weight: 620; }
+.m2-record-summary > strong { margin-inline-start: auto; color: var(--ink); font-weight: 620; }
 .m2-record-summary > span { max-width: 100%; overflow-wrap: anywhere; }
 .m2-record-values { color: var(--muted); font-size: 11px; }
 .m2-set-note { border-top: 1px solid var(--line); padding-top: 8px; }

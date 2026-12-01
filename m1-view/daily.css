@@ -21,6 +21,7 @@
   --danger: #a83643;
   font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
   font-size: 13px;
+  font-variant-numeric: tabular-nums;
 }
 
 :root[data-theme="dark"] {
@@ -49,11 +50,17 @@
 *, *::before, *::after { box-sizing: border-box; }
 html, body, #surface, .daily-stage { inline-size: 100%; block-size: 100%; margin: 0; }
 html, body { background: transparent; color: var(--text); overflow: hidden; }
-button, input, select { font: inherit; }
-button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+button, input, select { font: inherit; font-variant-numeric: inherit; }
+button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 input, select { accent-color: var(--accent); }
 ::selection { color: var(--fg); background: var(--accent-soft); }
 [hidden] { display: none !important; }
+
+.ccv-value { font-variant-numeric: tabular-nums; white-space: nowrap; overflow-wrap: normal; }
+.ccv-precision { min-width: 0; }
+.ccv-precision summary { cursor: pointer; width: fit-content; }
+.ccv-precision summary::marker { font-size: .55em; color: var(--muted); }
+.ccv-precision > .ccv-value { color: var(--muted); font-size: 12px; font-weight: 500; margin-top: 2px; }
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; transition-duration: .01ms !important; animation-duration: .01ms !important; }

@@ -3,6 +3,7 @@ import { releaseLabel } from './m4-labels.mjs';
 import { connectionStatus } from './connection.mjs';
 import { quotaWindows } from './quotas.mjs';
 import { patchChildren } from './live-dom.mjs';
+import { compactTokens, precisionReading, usdReading } from './readings.mjs';
 
 const TAB_ROUTES = ['context', 'quota', 'tokens', 'speed'];
 const TAB_LABELS = { context:'chatTab', quota:'quotaTab', tokens:'usageTab', speed:'speedTab' };
@@ -430,14 +431,16 @@ export function createPanel(root, api) {
     const reported = speed?.basis === 'reported-rate';
     const quotaLine = quota?.state === 'stale' ? t('stale') : quota?.state === 'current' ? pct(quota.remaining) : '—';
     const quotaNote = quota?.state === 'stale' ? `${t('sampledLast')} ${date(quota.sampledAt)}` : quota ? t(quota.cycle) : t('notReported');
+    const sessionCost = recent.estimatedUsd ?? activity().totals?.estimatedUsd;
+    const remainderLabel = value => t('contextLeft').replace('{value}',value);
     return `<section class="m2-section m2-session" data-key="chat-session"><div class="m2-section-heading"><h2>${title('context')}</h2></div>
       <div class="m2-chat-state" data-key="chat-state"><span class="m2-state ${pinned ? 'pinned' : ready() ? 'live' : state.key}" role="status">${escape(pinned && target ? `${t('pinnedTo')} ${chatLabel(target,target.id)}` : ready() ? t('live') : pending === 'pin' ? t('pinning') : state.label)}</span>
       ${pinned ? `<button class="m2-link" type="button" data-action="unpin" data-focus="unpin">${title('unpin')}</button>` : recoveryButton(state, 'recovery')}</div>
       <dl class="m2-overview" data-key="chat-readings">
-        <div><dt>${title('contextUse')}</dt><dd>${escape(pct(fraction))}</dd><small>${finite(remainder) ? escape(t('contextLeft').replace('{value}',number(remainder))) : title('notReported')}</small>${ready() && finite(fraction) ? `<span class="m2-context-reading">${number(used)} / ${number(limit)} Token</span>` : ''}</div>
+        <div><dt>${title('contextUse')}</dt><dd>${escape(pct(fraction))}</dd><div class="m2-context-remainder">${finite(remainder) ? precisionReading(remainderLabel(compactTokens(remainder)),remainderLabel(number(remainder))) : title('notReported')}</div>${ready() && finite(fraction) ? `<span class="m2-context-reading">${number(used)} / ${number(limit)} Token</span>` : ''}</div>
         <div><dt>${title('quotaRemaining')}</dt><dd class="${quota?.state === 'stale' ? 'is-stale' : ''}">${escape(quotaLine)}</dd><small>${escape(quotaNote)}</small>${periodButtons(['short','week'],'chat')}</div>
-        <div><dt>${title(reported ? 'lastReported' : 'latestAverage')}</dt><dd>${finite(speed?.tokensPerSecond) ? `${number(speed.tokensPerSecond,1)} <span>tok/s</span>` : '—'}</dd><small>${finite(speed?.tokensPerSecond) && !reported ? title('waitIncluded') : ''}</small></div>
-        <div><dt>${title('sessionEstimate')}</dt><dd>${escape(estimatedCost(recent.estimatedUsd ?? activity().totals?.estimatedUsd,totalRateReason(activity().totals)))}</dd></div>
+        <div><dt>${title(reported ? 'lastReported' : 'latestAverage')}</dt><dd class="ccv-value">${finite(speed?.tokensPerSecond) ? `${number(speed.tokensPerSecond,1)} <span class="m2-unit">tok/s</span>` : '—'}</dd><small>${finite(speed?.tokensPerSecond) && !reported ? title('waitIncluded') : ''}</small></div>
+        <div><dt>${title('sessionEstimate')}</dt><dd>${finite(sessionCost) ? usdReading(sessionCost,locale()) : escape(estimatedCost(sessionCost,totalRateReason(activity().totals)))}</dd></div>
       </dl>
       <div class="m2-overview-actions" data-key="chat-actions">${snapshot.workbenchEnabled ? `<button class="m2-primary" type="button" data-dock="workspace" data-focus="workspace">${title('workspaceHome')}</button>` : ''}${more()}</div>
       </section>${pinBlock()}`;
@@ -526,9 +529,9 @@ export function createPanel(root, api) {
       const key = stateLabels[row.status] ?? 'unknown';
       const source = row.source === 'desktop' ? 'desktop' : row.source === 'cli' ? 'cliShort' : 'unknown';
       return `<li><div class="m2-record-title"><strong>${escape(row.model || t('unknown'))}</strong><span>${escape(date(row.at ?? row.startedAt))}</span></div>
-        <div class="m2-record-summary"><span class="m2-state ${key}">${title(key)}</span><span>${title(source)}</span><span>${escape(accounts.get(accountKey(row)) ?? (accountKey(row) ? t('account') : t('unassigned')))}</span>${finite(row.totalTokens) ? `<strong>${number(row.totalTokens)} Token</strong>` : ''}</div>
-        ${mode === 'speed' ? `<span class="m2-record-values">${finite(row.tokensPerSecond) ? `${number(row.tokensPerSecond, 1)} Token/s` : '—'}</span>` : `<span class="m2-record-values">${title('input')} ${recordedNumber(row.inputTokens)} (${title('cache')} ${recordedNumber(row.cachedInputTokens)}) · ${title('output')} ${recordedNumber(row.outputTokens)}</span>`}
-        <span class="m2-record-values">${title('reference')} ${escape(estimatedCost(row.estimatedUsd,row.unpricedReason))}${finite(row.latencyMs) ? ` · ${title('duration')} ${number(row.latencyMs / 1000, 2)} s` : ''}${mode !== 'speed' && finite(row.tokensPerSecond) ? ` · ${number(row.tokensPerSecond, 1)} Token/s` : ''}</span></li>`;
+        <div class="m2-record-summary"><span class="m2-state ${key}">${title(key)}</span><span>${title(source)}</span><span>${escape(accounts.get(accountKey(row)) ?? (accountKey(row) ? t('account') : t('unassigned')))}</span>${finite(row.totalTokens) ? `<strong class="ccv-value">${number(row.totalTokens)} Token</strong>` : ''}</div>
+        ${mode === 'speed' ? `<span class="m2-record-values ccv-value">${finite(row.tokensPerSecond) ? `${number(row.tokensPerSecond, 1)} Token/s` : '—'}</span>` : `<span class="m2-record-values">${title('input')} ${recordedNumber(row.inputTokens)} (${title('cache')} ${recordedNumber(row.cachedInputTokens)}) · ${title('output')} ${recordedNumber(row.outputTokens)}</span>`}
+        <span class="m2-record-values">${title('reference')} ${finite(row.estimatedUsd) ? usdReading(row.estimatedUsd,locale(),false) : escape(estimatedCost(row.estimatedUsd,row.unpricedReason))}${finite(row.latencyMs) ? ` · ${title('duration')} <span class="ccv-value">${number(row.latencyMs / 1000, 2)} s</span>` : ''}${mode !== 'speed' && finite(row.tokensPerSecond) ? ` · <span class="ccv-value">${number(row.tokensPerSecond, 1)} Token/s</span>` : ''}</span></li>`;
     }).join('')}</ul>${rows.length > page ? `<button type="button" class="m2-secondary" data-action="next-page" data-focus="next-page">${title('moreRows')}</button>` : ''}`;
   }
 

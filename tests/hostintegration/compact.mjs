@@ -12,7 +12,7 @@ const { chromium } = require(playwright);
 const allowed = new Map([
   ['daily.html','text/html; charset=utf-8'], ['daily.mjs','text/javascript'], ['daily.css','text/css'],
   ['panel.mjs','text/javascript'], ['live-dom.mjs','text/javascript'], ['panel.css','text/css'], ['surfaces.mjs','text/javascript'], ['surfaces.css','text/css'],
-  ['quotas.mjs','text/javascript'], ['connection.mjs','text/javascript'],
+  ['quotas.mjs','text/javascript'], ['connection.mjs','text/javascript'], ['readings.mjs','text/javascript'],
   ['m4-settings.mjs','text/javascript'], ['m4-labels.mjs','text/javascript'], ['m4-settings.css','text/css'],
 ]);
 const view = new URL('../../m1-view/',import.meta.url);

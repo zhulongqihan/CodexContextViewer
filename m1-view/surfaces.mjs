@@ -1,5 +1,6 @@
 import { connectionStatus } from './connection.mjs';
 import { quotaWindows } from './quotas.mjs';
+import { compactTokens } from './readings.mjs';
 
 const labels = {
   "zh-CN": {
@@ -90,7 +91,6 @@ const formatters = new Map(Object.keys(labels).map(locale => [locale, {
   abbreviated: new Intl.NumberFormat(locale, { notation: "compact", maximumFractionDigits: 1 }),
   decimal: new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }),
 }]));
-const railTokens = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 });
 
 function sampleText(stamp, locale) {
   return isNumber(stamp) && stamp <= 8.64e15 ? new Intl.DateTimeFormat(locale, { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit' }).format(stamp) : word(locale,'notRecorded');
@@ -128,7 +128,7 @@ export function readingModel(snapshot, prefs = {}) {
       : { label:model.quota.label, compactLabel:label, value:word(locale,'past'), fraction:null, level:'historical', detail:`${label} · ${word(locale,'past')} · ${sampled}` };
   }
   if (isNumber(usage?.totalTokens)) {
-    model.tokens = { value: railTokens.format(usage.totalTokens), level: "good", detail: `${word(locale,"sessionTotal")} ${whole.format(usage.totalTokens)} Token` };
+    model.tokens = { value: compactTokens(usage.totalTokens), level: "good", detail: `${word(locale,"sessionTotal")} ${whole.format(usage.totalTokens)} Token` };
   }
   if (isNumber(activity?.speed?.tokensPerSecond)) {
     const speed = decimal.format(activity.speed.tokensPerSecond);

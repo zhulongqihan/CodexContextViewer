@@ -27,7 +27,7 @@ const checks=[];
 const screenshots=[];
 const errors=[];
 const id='11111111-1111-4111-8111-111111111111';
-const version='0.2.0';
+const version = JSON.parse(await fs.readFile(new URL('../../src-tauri/tauri.conf.json',import.meta.url),'utf8')).version;
 const ensure=(description,condition)=>{assert.ok(condition,description);checks.push(description);};
 
 async function pageFor(surface,locale,theme,width) {
@@ -38,7 +38,7 @@ async function pageFor(surface,locale,theme,width) {
     const state={mode:'workspace',workbenchEnabled:true,route:'context',viewerVersion:version,preferences:{locale,theme,orbVisible:true,barOffset:[0,0]},scope:{alias:'A',bound:true,bindingGeneration:1},identity:{status:'bound',threadId:id,bindingGeneration:1,quota:{sampledAt,planType:'Fixture',windows:[{cycle:'week',pool:'Fixture Pool',usedPercent:76,resetsAt:Math.floor(Date.now()/1000)+12000}]},usage:{contextWindow:262144,totalTokens:34000},activity:{model:'gpt-fixture'}},
       ledger:{pricing:{version:'example-price-table',currency:'USD',subscriptionPaidUsd:10},totals:{requests:8,pricedRequests:3}}};
     const release={version,preferences:{windowPreferences:{scope:'all',global:{mode:'default',tokens:null},models:{}},quotaReminder:{enabled:false,period:'short',remaining:15},updateChannel:'stable',instructionLevel:0},connection:{status:'bound',binding:'bound',source:'rollout',threadId:id,sampledAt,sampleMillis:12,backendVersion:version,hostVersion:'4.1.1000.0',aligned:true},
-      diagnostics:{statisticsBytes:255,preview:{schema:1,binding:'bound',sampleMillis:12}},model:{actual:'gpt-fixture',provider:'sample-provider',observed:262144,configured:null,platformLimit:null},cli:{canRestore:false,applied:false},quota:{...state.identity.quota,reminder:{active:true,remaining:8}},cache:{cachedInputTokens:1240,inputTokens:2480,hitPercent:50},recovery:{observedCompactions:2,lastCompactionAt:sampledAt},proxy:{configured:false,checkedAt:Date.now()},updates:{channel:'preview',checkStatus:'checked',available:true,candidate:'0.2.1',checkedAt:sampledAt,releaseNotesAvailable:true,autostartAvailable:false}};
+      diagnostics:{statisticsBytes:255,preview:{schema:1,binding:'bound',sampleMillis:12}},model:{actual:'gpt-fixture',provider:'sample-provider',observed:262144,configured:null,platformLimit:null},cli:{canRestore:false,applied:false},quota:{...state.identity.quota,reminder:{active:true,remaining:8}},cache:{cachedInputTokens:1240,inputTokens:2480,hitPercent:50},recovery:{observedCompactions:2,lastCompactionAt:sampledAt},proxy:{configured:false,checkedAt:Date.now()},updates:{channel:'preview',checkStatus:'checked',available:true,candidate:version.replace(/\d+$/, patch=>String(Number(patch)+1)),checkedAt:sampledAt,releaseNotesAvailable:true,autostartAvailable:false}};
     window.CCV_GATE={surface};
     window.calls=[];
     window.disconnect=()=>{state.identity={status:'unknown',bindingGeneration:2};state.scope={...state.scope,bound:false,bindingGeneration:2};release.connection={status:'unknown',binding:'unknown',threadId:null,backendVersion:version,aligned:true};release.diagnostics.preview={schema:1,binding:'unknown',sampleMillis:null};release.cache=null;release.quota=null;window.dispatchEvent(new CustomEvent('ccv-binding-invalidated',{detail:2}));};
@@ -97,7 +97,7 @@ try {
   ensure('Compact settings is a dedicated page with no product tabs or sidebar',await panel.getByRole('tab').count()===0 && await panel.locator('aside').count()===0);
   await panel.getByText('版本一致',{exact:true}).waitFor();
   await panel.getByText('测试版',{exact:true}).waitFor();
-  await panel.getByText('0.2.1',{exact:true}).waitFor();
+  await panel.getByText(version.replace(/\d+$/, patch=>String(Number(patch)+1)),{exact:true}).waitFor();
   await clickAndWait(panel,'刷新检查结果','check-updates');
   await clickAndWait(panel,'打开版本说明','open-official');
   await press(section(panel,'account'));
@@ -233,6 +233,7 @@ try {
   await narrow.getByRole('button',{name:'Settings',exact:true}).click();
   await narrow.locator('h2#m4-section-title').getByText('Appearance and docking').waitFor();
   ensure('English settings has no horizontal overflow at 440px',await narrow.locator('.m4-settings').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+  await capture(narrow,'P2-窄版深色设置.png');
   await press(section(narrow,'local'));
   await narrow.getByText('Local Codex session records',{exact:true}).waitFor();
   ensure('No renderer errors',errors.length===0);

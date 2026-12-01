@@ -108,13 +108,14 @@ if($Suite -eq 'Workbench'){
             $report.cli | ConvertTo-Json
         }
         Stage 'cli-loopback-dashboard' {
+            $dashboardFixture=New-ViewerRolloutFixture $folder -Dashboard
             $spawn=[Diagnostics.ProcessStartInfo]::new($exe)
             $spawn.RedirectStandardOutput=$true; $spawn.RedirectStandardError=$true; $spawn.UseShellExecute=$false; $spawn.CreateNoWindow=$true
             foreach($arg in @('--m3-cli','dashboard','--port','0','--no-open')){$spawn.ArgumentList.Add($arg)}
             $spawn.Environment['TEMP']=$folder;$spawn.Environment['TMP']=$folder
             $paths=Get-ViewerDevEnvironment
             foreach($key in $paths.Keys){$spawn.Environment[$key]=$paths[$key]}
-            $spawn.Environment['CCV_TEST_CODEX_HOME']=$fixture.Root
+            $spawn.Environment['CCV_TEST_CODEX_HOME']=$dashboardFixture.Root
             $null=$spawn.Environment.Remove('CCV_DISABLE_ROLLOUTS')
             $process=[Diagnostics.Process]::Start($spawn)
             try {

@@ -51,7 +51,7 @@
 .ccv-rail-label { color: var(--surface-muted); font-size: 10px; }
 .ccv-rail-unpin { flex-basis: 49px; color: var(--surface-ink); padding-inline: 1px; }
 .ccv-rail-unpin:not([hidden]) ~ :is([data-route="requests"],[data-route="settings"]) { display: none; }
-.ccv-rail-reading { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--surface-ink); font-weight: 550; font-variant-numeric: tabular-nums; }
+.ccv-rail-reading { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--surface-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 .ccv-rail-button[data-level="unknown"] .ccv-rail-reading,
 .ccv-rail-button[data-level="historical"] .ccv-rail-reading { color: var(--surface-muted); }
 .ccv-rail-button svg { width: 14px; height: 14px; flex: 0 0 14px; }

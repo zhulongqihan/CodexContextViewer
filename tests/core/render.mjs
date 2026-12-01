@@ -9,7 +9,7 @@ const [output, modulePath, edge] = process.argv.slice(2);
 const require = createRequire(import.meta.url);
 const { chromium } = require(modulePath);
 const assets = fileURLToPath(new URL("../../m1-view/", import.meta.url));
-const served = new Set(["daily.html", "daily.mjs", "daily.css", "panel.mjs", "panel.css", "surfaces.mjs", "surfaces.css", "m4-settings.mjs", "m4-labels.mjs", "m4-settings.css", "quotas.mjs", "connection.mjs", "live-dom.mjs", "control.html", "control.mjs", "control.css"]);
+const served = new Set(["daily.html", "daily.mjs", "daily.css", "panel.mjs", "panel.css", "surfaces.mjs", "surfaces.css", "m4-settings.mjs", "m4-labels.mjs", "m4-settings.css", "quotas.mjs", "connection.mjs", "live-dom.mjs", "readings.mjs", "control.html", "control.mjs", "control.css"]);
 const mime = { html:"text/html; charset=utf-8", mjs:"text/javascript; charset=utf-8", css:"text/css; charset=utf-8" };
 const host = http.createServer(async (request, response) => {
   const file = new URL(request.url, "http://127.0.0.1").pathname.slice(1) || "daily.html";
@@ -39,10 +39,10 @@ const fixture = {
   preferences:{theme:"system",locale:"zh-CN",barMode:"complete",orbVisible:true,orbPosition:null,quotaPeriod:"auto",usageView:"tokens"},
   recent:[{id:target,label:"Viewer 演示对话",preview:"查看 … 中的结果",sampledAt:sample}],
   ledger:{source:"rollout",coverage:"complete",accounts:[{id:"local-account",label:"本机账号 1"}],requests,sampledAt:sample,inflight:[],pricing},
-  identity:{status:"bound",threadId:target,bindingGeneration:1, usage:{contextTokens:119550,contextWindow:475000,inputTokens:22800,cachedInputTokens:12400,outputTokens:1650,totalTokens:185210,sampledAt:sample},
+  identity:{status:"bound",threadId:target,bindingGeneration:1, usage:{contextTokens:119550,contextWindow:275890,inputTokens:22800,cachedInputTokens:12400,outputTokens:1650,totalTokens:185210,sampledAt:sample},
     quota:{source:"rollout-account-snapshot",sampledAt:sample,windows,accountScope:"account",schedule:null},
     activity:{source:"rollout",model:"gpt-6.2-sol",cwd:"C:\\Examples\\ViewerDemo",requestCount:requests.length,requests,
-      changes:[{kind:"compaction",at:sample,description:"fixture"}], totals:{requests:requests.length,inputTokens:148000,cachedInputTokens:79500,outputTokens:4810,totalTokens:152810,estimatedUsd:.462,cacheSavingsUsd:.205,pricedRequests:15,unpricedRequests:0},
+      changes:[{kind:"compaction",at:sample,description:"fixture"}], totals:{requests:requests.length,inputTokens:148000,cachedInputTokens:79500,outputTokens:4810,totalTokens:152810,estimatedUsd:.5321,cacheSavingsUsd:.205,pricedRequests:15,unpricedRequests:0},
       speed:{latencyMs:9180,timeToFirstTokenMs:790,tokensPerSecond:128.2,model:"gpt-6.2-sol",scope:"turn",basis:"client-observed-turn"},pricing}}
 };
 
@@ -154,7 +154,14 @@ try {
   assert.equal(await panel.locator('.m2-overview > div').count(),4);
   assert.equal(await panel.locator('.m2-overview-actions button').count(),2);
   assert.match(await panel.locator('.m2-overview').innerText(), /含等待/);
+  assert.match(await panel.locator('.m2-overview').innerText(), /156K/);
   await shot(panel,"03-紧凑浮层.png");
+  const precise = panel.locator('.m2-overview details').filter({hasText:'$0.53'});
+  assert.equal(await precise.locator('summary').innerText(),'$0.53');
+  await precise.locator('summary').press('Enter');
+  assert.match(await precise.innerText(),/0\.5321/);
+  await precise.locator('summary').press('Enter');
+  pass("compact-readings","156K 紧凑读数，费用可由键盘展开到原始精度");
   await chooseChat(panel);
   assert.match(await panel.locator('[data-chat]').first().textContent(), /Viewer 演示对话[\s\S]*查看 … 中的结果/);
   await panel.locator('[data-action="paste-pin"]').click();
@@ -309,13 +316,18 @@ try {
   await called(pinnedBar,'gate_unpin');
   pass("caption-settings","24 DIP 标题区控制条、人工固定图标、X/Y 偏移保存和重置");
 
-  for (const width of [440,480,520,355]) {
-    const responsive = await open("panel",width,648);
+  const sizes = [440,480,520,355].map(width => [width,'zh-CN','light']);
+  const languageThemes = ['zh-CN','zh-TW','en'].flatMap(locale => ['light','dark'].map(theme => [484,locale,theme]));
+  for (const [width,locale,theme] of [...sizes,...languageThemes]) {
+    const responsive = await open("panel",width,648,"context",{preferences:{...fixture.preferences,locale,theme}});
     await responsive.locator(".m2-session").waitFor();
-    assert.ok(await responsive.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await responsive.locator('html').getAttribute('data-theme'),theme);
+    assert.ok(await responsive.locator('.m2-panel-scroll').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await responsive.locator('.m2-overview dd .ccv-precision summary').press('Space');
+    assert.ok(await responsive.locator('.m2-panel-scroll').evaluate(node => node.scrollWidth <= node.clientWidth + 1));
     await responsive.context().close();
   }
-  pass("panel-widths","440、480、520 及窄宿主 355px，无横向页面滚动");
+  pass("panel-widths","355、440、480、520px 与三语双主题 484px，展开精确金额后仍无横向滚动");
   const control = await browser.newPage({viewport:{width:366,height:336}});
   control.on('pageerror',error=>errors.push(error.message));
   await control.route('**/*', entry=>entry.request().url().startsWith(new URL(url).origin) ? entry.continue() : entry.abort());
@@ -334,6 +346,7 @@ try {
   const controlUrl = new URL('control.html',url).toString();
   await control.goto(controlUrl);
   await control.getByText('已暂停会话采集',{exact:true}).waitFor();
+  await shot(control,'P2-启停控制.png');
   await control.getByRole('button',{name:'恢复采集'}).click();
   await control.getByText('已跟随 Codex',{exact:true}).waitFor();
   await control.getByRole('button',{name:'打开工作台'}).click();
