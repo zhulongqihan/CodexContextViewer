@@ -24,7 +24,7 @@ assert.equal(moveItem(a.order,"trend","overview")[0].id,"trend");
 const moduleLoader=createRequire(import.meta.url);
 const {chromium}=moduleLoader(modulePath);
 const assets=fileURLToPath(new URL("../../m1-view/",import.meta.url));
-const allowed=new Set(["workbench.html","workbench.mjs","workbench.css","workbench-layout.mjs","workbench-cards.mjs","workbench-labels.mjs","analytics.mjs","analytics.css","daily.css","surfaces.mjs","panel.mjs","m4-settings.mjs","m4-labels.mjs","m4-settings.css"]);
+const allowed=new Set(["workbench.html","workbench.mjs","workbench.css","workbench-layout.mjs","workbench-cards.mjs","workbench-labels.mjs","analytics.mjs","analytics.css","daily.css","surfaces.mjs","connection.mjs","quotas.mjs","panel.mjs","m4-settings.mjs","m4-labels.mjs","m4-settings.css"]);
 const mime={html:"text/html; charset=utf-8",mjs:"application/javascript; charset=utf-8",css:"text/css; charset=utf-8"};
 const host=http.createServer(async(request,response)=>{
   const file=new URL(request.url,"http://127.0.0.1").pathname.slice(1)||"workbench.html";
@@ -276,17 +276,29 @@ try {
   assert.equal(await side.locator("html").getAttribute("data-theme"),"dark");
   assert.equal(await side.getByRole("heading",{name:"Workbench",exact:true}).count(),1);
   assert.equal(await side.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
+  await side.getByRole("button",{name:"Return to chat"}).click();
+  await side.getByRole("button",{name:"Close companion"}).click();
+  assert.equal(await side.evaluate(() => window.ccvCalls.some(call => call.payload?.action === "return-host")
+    && window.ccvCalls.some(call => call.payload?.action === "close-companion")),true);
   await side.getByText("More",{exact:true}).click();
   await side.getByRole("button",{name:"Collapse"}).click();
   await side.getByRole("button",{name:"Expand"}).waitFor();
   assert.equal(await side.locator(".wb-body").isVisible(),false);
   await side.getByRole("button",{name:"Expand"}).click();
   await side.getByRole("heading",{name:"Workbench",exact:true}).waitFor();
-  pass("companion-width","485 px 伴生视图单列，导航横排，不产生全页横向溢出。");
+  await side.evaluate(() => { window.ccvFixture.companionNeedsSpace=true; window.ccvFixture.expanded=false; });
+  await side.getByText("Limited space",{exact:true}).waitFor();
+  await side.getByRole("button",{name:"Full workbench"}).click();
+  assert.equal(await side.evaluate(() => window.ccvCalls.some(call => call.payload?.action === "workspace")),true);
+  pass("companion-width","485 px 单列无横向溢出，归还聊天焦点与关闭分别触发，窄摘要能一键打开工作台。");
 
-  const unknown=await openPage({state:{scope:{alias:"B",bound:false,status:"unknown"},identity:{status:"unknown"},diagnostics:fixture.diagnostics}});
+  const unknown=await openPage({state:{scope:{alias:"B",bound:false,status:"unknown"},identity:{status:"unknown",reason:"ambiguous"},diagnostics:fixture.diagnostics}});
   assert.equal(await unknown.locator("[data-module]").count(),0);
-  pass("unknown-scope","未确认会话时不显示旧诊断数据。");
+  await unknown.getByText("发现相似对话",{exact:true}).last().waitFor();
+  await unknown.getByRole("button",{name:"选择会话"}).click();
+  assert.equal(await unknown.evaluate(() => window.ccvCalls.some(call => call.payload?.action === "compact"
+    && call.payload.state.clickSource === "choose-chat")),true);
+  pass("unknown-scope","识别歧义时清空旧数据，选择会话按钮直达选择器。");
 
   assert.deepEqual(errors,[],"Production renderer generated no JS exceptions.");
   process.stdout.write(JSON.stringify({scope:"M3-workbench-renderer-fixture",passed:true,checks,errors,artifacts})+"\n");

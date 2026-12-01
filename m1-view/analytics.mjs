@@ -1,3 +1,5 @@
+import {quotaWindow} from './quotas.mjs';
+
 const MS_DAY = 86_400_000;
 const FALLBACK_PALETTE = ['#e8edf1','#c7d8e8','#8db5d0','#4d8bb3','#236088'];
 const LINE_COLORS = ['#4292cd','#c27632','#56a376','#9376b9','#d76373','#879a41'];
@@ -19,6 +21,7 @@ const labels = {
   total:['累计 Token','累計 Token','Total tokens'], input:['输入 Token','輸入 Token','Input tokens'], output:['输出 Token','輸出 Token','Output tokens'], cached:['缓存 Token','快取 Token','Cached tokens'], date:['日期','日期','Date'], useCount:['请求数','請求數','Requests'],
   lastWeek:['近 7 日','近 7 日','Last 7 days'], prevWeek:['此前 7 日','此前 7 日','Prior 7 days'], tools:['常用工具','常用工具','Top tools'], commands:['常用命令','常用命令','Top commands'], skills:['常用技能','常用技能','Top skills'], archive:['会话档案','對話檔案','Chat archive'], project:['项目','專案','Project'], open:['打开','開啟','Open'], recent:['最近活跃','最近活躍','Most recent'], cost:['API 参考费用','API 參考費用','API reference cost'],
   account:['账号','帳號','Account'], pool:['共享池','共用池','Pool'], quotaRemain:['剩余额度','剩餘額度','Quota remaining'], resetAt:['重置时间','重設時間','Reset time'], quotaBasis:['账号和共享池来自本机日志的可核对归属。','帳號和共用池來自本機日誌可核對的歸屬。','Accounts and pools are based on verifiable local rollout metadata.'],
+  quotaShort:['短周期','短週期','Short window'], quotaWeek:['周额度','週額度','Weekly'], quotaPeriod:['周期','週期','Window'], quotaStale:['已过期','已過期','Expired'], quotaSample:['上次采样','上次取樣','Last sample'], quotaNoSample:['没有记录采样时间','未記錄取樣時間','Sample time unavailable'], quotaRefresh:['刷新额度','重新整理額度','Refresh quota'],
   sub:['订阅详情','訂閱詳情','Subscription'], paid:['自定义实付','自訂實付','Custom amount paid'], method:['获取方式','取得方式','Acquisition'], region:['地区','地區','Region'], currency:['币种','幣別','Currency'], amount:['实付金额','實付金額','Amount paid'], cycle:['周期','週期','Billing cycle'], expiry:['有效期','有效期','Valid through'], note:['备注','備註','Note'],
   direct:['直接订阅','直接訂閱','Direct'], store:['应用商店','應用商店','App store'], organization:['组织提供','組織提供','Organization'], other:['其他','其他','Other'], month:['月付','月付','Monthly'], annual:['年付','年付','Yearly'], once:['一次性','一次性','One-time'],
 };
@@ -228,11 +231,19 @@ export function mountAnalytics(root, options = {}) {
 
   function accounts() {
     const accounts = Array.isArray(data.quotaAccounts) ? data.quotaAccounts : [];
+    const now = Date.now();
+    const time = value => value === null ? '—' : new Date(value).toLocaleString(locale);
     const lines = accounts.flatMap(account=>{
       const windows = Array.isArray(account.windows) && account.windows.length ? account.windows : [null];
-      return windows.map(window=>`<tr>${cell(account.label || account.accountId || t('unassigned'))}${cell(account.planType ?? t('unknown'))}${cell(window?.pool ?? t('unknown'))}${cell(finite(window?.usedPercent)?num(100-window.usedPercent,1)+'%':'—')}${cell(finite(timestamp(window?.resetsAt))?new Date(timestamp(window.resetsAt)).toLocaleString(locale):'—')}</tr>`);
+      return windows.map(item=>{
+        const window = quotaWindow(item, account.sampledAt, now);
+        const cycle = t(window.cycle === 'short' ? 'quotaShort' : window.cycle === 'week' ? 'quotaWeek' : 'quotaPeriod');
+        const value = window.state === 'current' ? num(window.remaining,1)+'%' : window.state === 'stale' ? t('quotaStale') : '—';
+        const sample = window.sampledAt === null ? t('quotaNoSample') : time(window.sampledAt);
+        return `<tr data-quota-state="${window.state}">${cell(account.label || account.accountId || t('unassigned'))}${cell(account.planType ?? t('unknown'))}${cell(item?.pool ?? t('unknown'))}${cell(cycle)}${cell(value)}${cell(time(window.resetsAt))}${cell(sample)}</tr>`;
+      });
     });
-    return `<header><h2>${t('quota')}</h2>${button('refresh',t('apply'))}</header><p class="m3a-note">${t('quotaBasis')}</p><section>${lines.length?table([t('account'),t('tier'),t('pool'),t('quotaRemain'),t('resetAt')],lines):empty()}</section>${subscriptionForm()}`;
+    return `<header><h2>${t('quota')}</h2>${button('refresh',t('quotaRefresh'))}</header><section>${lines.length?table([t('account'),t('tier'),t('pool'),t('quotaPeriod'),t('quotaRemain'),t('resetAt'),t('quotaSample')],lines):empty()}</section>${subscriptionForm()}`;
   }
 
   function insights() {

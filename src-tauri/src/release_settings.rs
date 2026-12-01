@@ -1,4 +1,4 @@
-use crate::{collectors::unix_millis, m3_cli::{atomic_text, optional_text}, no_reparse, runtime_root};
+use crate::{collectors::{quota_sample_current, unix_millis}, m3_cli::{atomic_text, optional_text}, no_reparse, runtime_root};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::{Path, PathBuf}, process, sync::{Mutex, OnceLock}};
@@ -131,7 +131,8 @@ fn threshold(verified: &Value, preference: &Value, now: u64) -> Option<(String, 
     if preference["enabled"] != true || verified["sourceStatus"] != "observed" { return None; }
     let period = preference["period"].as_str()?;
     let threshold = preference["remaining"].as_u64()?;
-    let mut windows = verified["windows"].as_array()?.iter().filter(|window| window["cycle"] == period);
+    let mut windows = verified["windows"].as_array()?.iter().filter(|window| window["cycle"] == period
+        && quota_sample_current(window["sampledAt"].as_str().or(verified["sampledAt"].as_str()), window["resetsAt"].as_u64(), now));
     let first = windows.next()?;
     // A quota cycle with multiple unlabelled pools is ambiguous.
     if windows.next().is_some() { return None; }
@@ -496,11 +497,17 @@ mod tests {
     #[test]
     fn quota_threshold_rejects_ambiguous_stale_and_missing_snapshots() {
         let pref = json!({"enabled":true,"period":"week","remaining":20});
-        let window = json!({"cycle":"week","usedPercent":85,"resetsAt":200});
-        assert_eq!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, 100), Some(("week".into(),15.0,20,200)));
-        assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, 200).is_none());
-        assert!(threshold(&json!({"sourceStatus":"stale","windows":[window.clone()]}), &pref, 100).is_none());
-        assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone(),window]}), &pref, 100).is_none());
+        let sampled = "2026-12-01T00:00:00Z";
+        let now = crate::collectors::unix_seconds(sampled).unwrap() + 30;
+        let reset = now + 7_200;
+        let window = json!({"cycle":"week","usedPercent":85,"resetsAt":reset,"sampledAt":sampled});
+        assert_eq!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now), Some(("week".into(),15.0,20,reset)));
+        assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now + 960).is_none());
+        let mut expired = window.clone();
+        expired["resetsAt"] = json!(now);
+        assert!(threshold(&json!({"sourceStatus":"observed","windows":[expired]}), &pref, now).is_none());
+        assert!(threshold(&json!({"sourceStatus":"stale","windows":[window.clone()]}), &pref, now).is_none());
+        assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone(),window]}), &pref, now).is_none());
     }
 
     #[test]

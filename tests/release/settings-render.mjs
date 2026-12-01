@@ -148,7 +148,8 @@ try {
   await clickAndWait(panel,'检测到 ChatGPT 的连通性','probe-proxy');
   await panel.getByText('已收到 HTTP 响应 · 200 · 10 ms',{exact:true}).waitFor();
 
-  await panel.getByRole('tab',{name:'当前会话',exact:true}).click();
+  await panel.getByRole('tab',{name:'会话',exact:true}).click();
+  await panel.getByRole('button',{name:'更多',exact:true}).click();
   await press(panel.getByRole('button',{name:'连接状态',exact:true}));
   await panel.getByText(id,{exact:true}).waitFor();
   await panel.getByRole('button',{name:'诊断预览'}).click();

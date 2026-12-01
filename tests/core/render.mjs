@@ -9,7 +9,7 @@ const [output, modulePath, edge] = process.argv.slice(2);
 const require = createRequire(import.meta.url);
 const { chromium } = require(modulePath);
 const assets = fileURLToPath(new URL("../../m1-view/", import.meta.url));
-const served = new Set(["daily.html", "daily.mjs", "daily.css", "panel.mjs", "panel.css", "surfaces.mjs", "surfaces.css", "m4-settings.mjs", "m4-labels.mjs", "m4-settings.css"]);
+const served = new Set(["daily.html", "daily.mjs", "daily.css", "panel.mjs", "panel.css", "surfaces.mjs", "surfaces.css", "m4-settings.mjs", "m4-labels.mjs", "m4-settings.css", "quotas.mjs", "connection.mjs", "control.html", "control.mjs", "control.css"]);
 const mime = { html:"text/html; charset=utf-8", mjs:"text/javascript; charset=utf-8", css:"text/css; charset=utf-8" };
 const host = http.createServer(async (request, response) => {
   const file = new URL(request.url, "http://127.0.0.1").pathname.slice(1) || "daily.html";
@@ -27,6 +27,7 @@ const sample = new Date(now - 1000).toISOString();
 const week = 7 * 86400000;
 const short = 5 * 3600000;
 const target = "11111111-1111-4111-8111-111111111111";
+const older = "22222222-2222-4222-8222-222222222222";
 const requests = Array.from({length:15}, (_, i) => ({ id:`fixture-${i+1}`, turnId:`sample-${i+1}`, at:new Date(now - (i+1)*600000).toISOString(), source:i%4 ? "desktop":"cli", accountId:i%4 ? "local-account":null, model:"gpt-6.2-sol", status:i===1 ? "failed":"succeeded", inputTokens:22400-i*300, cachedInputTokens:11200-i*150, outputTokens:1900-i*50, totalTokens:24300-i*350, estimatedUsd:.028435 - i*.001, cacheSavingsUsd:.02315, timeToFirstTokenMs:790, latencyMs:9180, tokensPerSecond:128.2 }));
 const windows = [
   {cycle:"short", pool:"Codex", windowMinutes:300, usedPercent:36, resetsAt:Math.round((now+short*.46)/1000), sampledAt:sample},
@@ -34,11 +35,11 @@ const windows = [
 ];
 const pricing = {source:"OpenAI",version:"2026-12-01-standard",estimated:true,currency:"USD",inputUsdPerMillion:2,cachedInputUsdPerMillion:.1,outputUsdPerMillion:10};
 const fixture = {
-  mode:"daily", status:"visible", surfaceVisible:true, dpi:96, barMode:"complete", route:"context", expanded:false, hostTheme:"light",
+  mode:"daily", status:"visible", surfaceVisible:true, dpi:96, barMode:"complete", route:"context", expanded:false, hostTheme:"light", workbenchEnabled:true, scope:{bound:true},
   preferences:{theme:"system",locale:"zh-CN",barMode:"complete",orbVisible:true,orbPosition:null,quotaPeriod:"auto",usageView:"tokens"},
   recent:[{id:target,label:"Viewer 演示对话",preview:"查看 … 中的结果",sampledAt:sample}],
   ledger:{source:"rollout",coverage:"complete",accounts:[{id:"local-account",label:"本机账号 1"}],requests,sampledAt:sample,inflight:[],pricing},
-  identity:{status:"bound",bindingGeneration:1, usage:{contextTokens:119550,contextWindow:475000,inputTokens:22800,cachedInputTokens:12400,outputTokens:1650,totalTokens:185210,sampledAt:sample},
+  identity:{status:"bound",threadId:target,bindingGeneration:1, usage:{contextTokens:119550,contextWindow:475000,inputTokens:22800,cachedInputTokens:12400,outputTokens:1650,totalTokens:185210,sampledAt:sample},
     quota:{source:"rollout-account-snapshot",sampledAt:sample,windows,accountScope:"account",schedule:null},
     activity:{source:"rollout",model:"gpt-6.2-sol",cwd:"C:\\Examples\\ViewerDemo",requestCount:requests.length,requests,
       changes:[{kind:"compaction",at:sample,description:"fixture"}], totals:{requests:requests.length,inputTokens:148000,cachedInputTokens:79500,outputTokens:4810,totalTokens:152810,estimatedUsd:.462,cacheSavingsUsd:.205,pricedRequests:15,unpricedRequests:0},
@@ -48,13 +49,17 @@ const fixture = {
 async function open(surface, width, height, route="context", overrides={}) {
   const context = await browser.newContext({viewport:{width,height},colorScheme:"light"});
   await context.route("**/*", entry => entry.request().url().startsWith(`http://127.0.0.1:${host.address().port}/`) ? entry.continue() : entry.abort());
-  await context.addInitScript(({surface, fixture, route, overrides, target}) => {
+  await context.addInitScript(({surface, fixture, route, overrides, target, older}) => {
     window.CCV_GATE = {surface, windowAlias:overrides.windowAlias ?? "A"};
     const state = structuredClone(fixture);
     window.fixtureState = state;
     state.route = route;
     Object.assign(state,overrides);
     window.calls = [];
+    const historic = {id:older,label:"旧项目",preview:"用于查找的合成会话摘要",sampledAt:fixture.identity.usage.sampledAt};
+    window.finishPin = item => {
+      state.identity = {...fixture.identity,status:"pinned",bindingGeneration:state.identity.bindingGeneration + 1,threadId:item.id,pinTarget:{id:item.id,label:item.label}};
+    };
     window.CCV_PREVIEW = {invoke: async (command, payload) => {
       window.calls.push([command,payload]);
       if (command === "gate_snapshot") return structuredClone(state);
@@ -64,13 +69,18 @@ async function open(surface, width, height, route="context", overrides={}) {
       if (command === "gate_action" && payload.action === "orb-show") state.preferences.orbVisible = true;
       if (command === "gate_action" && payload.action === "orb-hide") state.preferences.orbVisible = false;
       if (command === "gate_paste_link") return `codex://threads/${target}`;
-      if (command === "gate_pin" || command === "gate_pin_recent") state.identity.status="pinned";
-      if (command === "gate_unpin") state.identity.status="bound";
+      if (command === "gate_search_sessions") return {items: payload.query.includes('旧项目') ? [historic] : [], hasMore:false,nextOffset:0};
+      if (command === "gate_pin") window.finishPin(state.recent[0]);
+      if (command === "gate_pin_recent") {
+        state.identity = {status:"unknown",reason:"pin-verification-pending",bindingGeneration:state.identity.bindingGeneration + 1,pinTarget:{id:historic.id,label:historic.label}};
+        window.completeOlderPin = () => window.finishPin(historic);
+      }
+      if (command === "gate_unpin") { state.identity = {...fixture.identity,bindingGeneration:state.identity.bindingGeneration + 1}; }
       if (command === "gate_cli_info") return {available:true,directory:state.identity.activity.cwd,model:"gpt-6.2-sol",version:"synthetic",isolated:true};
       if (command === "gate_cli_launch") return {launched:true,pid:1};
       return null;
     }};
-  },{surface,fixture,route,overrides,target});
+  },{surface,fixture,route,overrides,target,older});
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   page.on("pageerror", error => errors.push(error.message));
@@ -82,13 +92,20 @@ async function open(surface, width, height, route="context", overrides={}) {
 const pass = (id, detail) => checks.push({id,detail});
 const shot = (page, file) => page.screenshot({path:path.join(output,file),omitBackground:true,animations:"disabled"});
 const called = (page, name, route) => page.waitForFunction(([name,route]) => window.calls.some(([command,arg]) => command === name && (route == null || arg?.route === route)),[name,route]);
+const more = page => page.locator('[data-action="toggle-more"]');
+async function chooseChat(page) {
+  await more(page).click();
+  await page.locator('[data-action="picker-open"]').click();
+}
 
 try {
-  const bar = await open("bar",338,36);
+  const bar = await open("bar",338,24);
   const quota = bar.locator('button[data-route="quota"]');
   await quota.click();
   assert.equal(await bar.locator('button[data-route="tokens"] .ccv-rail-reading').textContent(),"185K");
-  assert.ok(await bar.locator(".ccv-rail-reading").evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1)));
+  const clipped = surface => surface.locator('.ccv-rail-reading').evaluateAll(nodes => nodes
+    .filter(node => node.getBoundingClientRect().height > 0 && node.scrollWidth > node.clientWidth + 1)
+    .map(node => [node.parentElement.dataset.route,node.textContent,node.scrollWidth,node.clientWidth]));
   await called(bar,"gate_navigate","quota");
   await quota.focus();
   await quota.press("Enter");
@@ -119,7 +136,8 @@ try {
   await shot(orb,"02-六瓣圆球.png");
   await orb.keyboard.press("Escape");
   await orb.locator('.ccv-orbit-center[aria-expanded="false"]').waitFor();
-  await orb.mouse.move(72,72);
+  const grip = await orb.locator('.ccv-orbit-grip').boundingBox();
+  await orb.mouse.move(grip.x + grip.width / 2,grip.y + grip.height / 2);
   await orb.mouse.down();
   await orb.mouse.move(96,72,{steps:4});
   await orb.mouse.up();
@@ -129,20 +147,39 @@ try {
   await called(orb,"gate_navigate","orb-menu");
   pass("orb-interactions","六瓣、键盘收起、拖动动作链与圆球右键菜单");
 
-  const panel = await open("panel",484,648);
+  const panel = await open("panel",484,552);
   await panel.locator(".m2-session").waitFor();
-  assert.equal(await panel.getByRole("tab").count(),4);
+  assert.deepEqual(await panel.getByRole("tab").allTextContents(),["会话","额度","用量","速度"]);
   assert.equal(await panel.locator("aside,.sidebar").count(),0);
+  assert.equal(await panel.locator('.m2-overview > div').count(),4);
+  assert.equal(await panel.locator('.m2-overview-actions button').count(),2);
+  assert.match(await panel.locator('.m2-overview').innerText(), /含等待/);
   await shot(panel,"03-紧凑浮层.png");
+  await chooseChat(panel);
+  assert.match(await panel.locator('[data-chat]').first().textContent(), /Viewer 演示对话[\s\S]*查看 … 中的结果/);
   await panel.locator('[data-action="paste-pin"]').click();
   await called(panel,"gate_pin");
   await panel.locator('[data-action="unpin"]').click();
   await called(panel,"gate_unpin");
-  const recent = panel.locator('[data-control="recent"]');
-  assert.match(await recent.locator('option').last().textContent(), /^Viewer 演示对话 · 查看 … 中的结果 · .+/);
-  await recent.selectOption(target);
+  await chooseChat(panel);
+  const search = panel.locator('#m2-chat-search');
+  await search.fill('旧项目');
+  await panel.evaluate(() => {
+    window.savedSearchField = document.activeElement;
+    window.fixtureState.identity.usage.contextTokens += 100;
+  });
+  await panel.locator(`[data-chat="${older}"]`).waitFor();
+  assert.equal(await panel.evaluate(() => window.savedSearchField === document.activeElement),true);
+  assert.equal(await search.inputValue(),'旧项目');
+  await panel.locator(`[data-chat="${older}"]`).click();
+  assert.equal(await panel.evaluate(() => window.calls.some(([command])=>command==='gate_pin_recent')),false);
+  await panel.locator('[data-action="confirm-chat"]').click();
   await called(panel,"gate_pin_recent");
-  pass("context-ui","四标签单列、脱敏近期会话摘要、深链和近期会话固定与解除");
+  await panel.getByText('正在核对会话…', {exact:true}).waitFor();
+  assert.equal(await panel.locator('.m2-state.pinned').count(),0);
+  await panel.evaluate(() => window.completeOlderPin());
+  await panel.locator('.m2-state.pinned').filter({hasText:/旧项目/}).waitFor();
+  pass("context-ui","四标签单列、四项指标、稳定搜索、深链与已确认的历史会话固定");
   const speedPanel = await open("panel",484,648,"speed");
   const speedBasis = speedPanel.locator('[data-speed-basis="client-observed-turn"]');
   assert.match(await speedBasis.textContent(), /日志开始和完成的时间差/);
@@ -150,14 +187,19 @@ try {
   await speedPanel.context().close();
   pass("speed-from-rollout-timing","显示真实轮次均速并标明客户端时间差口径");
   await panel.evaluate(() => {
-    window.fixtureState.identity = {status:"unknown",bindingGeneration:2};
-    window.dispatchEvent(new CustomEvent("ccv-binding-invalidated",{detail:2}));
+    const generation = window.fixtureState.identity.bindingGeneration + 1;
+    window.fixtureState.identity = {status:"unknown",reason:"ambiguous-fingerprint-match",bindingGeneration:generation};
+    window.dispatchEvent(new CustomEvent("ccv-binding-invalidated",{detail:generation}));
   });
-  await panel.waitForFunction(() => !document.querySelector(".m2-context-reading") && !!document.querySelector('[data-action="paste-pin"]'));
+  await panel.waitForFunction(() => !document.querySelector(".m2-context-reading") && !!document.querySelector('[data-action="recover-choose"]'));
+  await panel.locator('[data-action="recover-choose"]').click();
+  await panel.locator('[data-action="paste-pin"]').waitFor();
+  await panel.locator('[data-action="picker-close"]').click();
   pass("unknown-clears","识别失效即撤下旧读数，保留手动固定入口");
   const peer = await open("panel",484,648,"context",{windowAlias:"B",identity:{...fixture.identity,usage:{...fixture.identity.usage,contextTokens:60000}}});
   await peer.locator(".m2-context-reading").waitFor();
   assert.match(await peer.locator(".m2-context-reading").textContent(), /60,000/);
+  await more(panel).click();
   await panel.locator('.m2-session [data-action="refresh"]').click();
   await called(panel,"gate_refresh");
   assert.match(await peer.locator(".m2-context-reading").textContent(), /60,000/);
@@ -165,17 +207,28 @@ try {
   pass("separate-frames","两个渲染窗口各自刷新和失效，彼此的会话读数保持独立");
 
   const quotaPanel = await open("panel",484,648,"quota");
-  await quotaPanel.locator('[data-pref="quotaPeriod"]').selectOption("both");
+  await quotaPanel.evaluate(() => {
+    window.fixtureState.identity.quota.windows[0].usedPercent = 99;
+    window.fixtureState.identity.quota.windows[0].resetsAt = Date.now() - 1000;
+  });
+  await quotaPanel.locator('[data-key="quota-week"]').waitFor();
+  assert.equal(await quotaPanel.locator('.m2-quota-reading strong').innerText(),'76%');
+  await quotaPanel.locator('[data-period="short"]').click();
+  await quotaPanel.locator('[data-key="quota-short"] .m2-state.stale').waitFor();
+  assert.equal(await quotaPanel.locator('.m2-quota-window progress').count(),0);
+  assert.match(await quotaPanel.locator('.m2-quota-window').innerText(),/上次采样/);
+  await quotaPanel.evaluate(() => { window.fixtureState.identity.quota.windows[0].resetsAt = Date.now() + 3_600_000; window.fixtureState.identity.quota.windows[0].usedPercent = 36; });
+  await quotaPanel.locator('[data-period="both"]').click();
   await quotaPanel.waitForFunction(() => window.fixtureState.preferences.quotaPeriod === "both");
   await quotaPanel.getByRole("tab").first().click();
-  await quotaPanel.getByRole("tab").last().click();
-  assert.equal(await quotaPanel.locator('[data-pref="quotaPeriod"]').inputValue(),"both");
+  await quotaPanel.getByRole("tab",{name:"额度",exact:true}).click();
+  assert.equal(await quotaPanel.locator('[data-period="both"]').getAttribute('aria-pressed'),"true");
   assert.equal(await quotaPanel.locator(".m2-quota-window").count(),2);
   await shot(quotaPanel,"04-额度看板.png");
   await quotaPanel.evaluate(() => { window.fixtureState.identity.quota.windows = window.fixtureState.identity.quota.windows.slice(1); });
   await quotaPanel.locator(".m2-quota-window").first().locator(".m2-state.unknown").waitFor();
   assert.equal(await quotaPanel.locator(".m2-quota-window").last().locator("progress").count(),1);
-  pass("quota-ui","额度周期显式选取、重开保留、单周期缺失保留另一档");
+  pass("quota-ui","自动跳过过期短周期，过期明确标采样时间，显式周期切换并保留另一档");
   const tokenPanel = await open("panel",484,648,"tokens");
   await tokenPanel.locator('div[role="tabpanel"]').waitFor();
   await shot(tokenPanel,"05-用量.png");
@@ -186,6 +239,21 @@ try {
   const requestsPanel = await open("panel",484,648,"requests");
   await requestsPanel.locator('div[role="tabpanel"]').waitFor();
   await shot(requestsPanel,"06-实时请求.png");
+  await requestsPanel.locator('[data-action="next-page"]').click();
+  await requestsPanel.evaluate(() => {
+    window.requestSelect = document.querySelector('[data-filter="account"]');
+    window.requestSelect.focus({preventScroll:true});
+    window.requestScroll = document.querySelector('.m2-panel-scroll');
+    window.requestScroll.scrollTop = 280;
+    window.fixtureState.ledger.accounts.push({id:'added',label:'合成账号 2'});
+    window.fixtureState.ledger.requests[0].totalTokens = 54321;
+  });
+  await requestsPanel.locator('.m2-records strong').filter({hasText:/54,321/}).waitFor();
+  assert.equal(await requestsPanel.locator('.m2-records > li').count(),15);
+  assert.equal(await requestsPanel.evaluate(() => window.requestSelect === document.activeElement && window.requestScroll.scrollTop === 280),true);
+  assert.equal(await requestsPanel.locator('option[value="added"]').count(),0);
+  await requestsPanel.locator('[data-filter="status"]').focus({preventScroll:true});
+  assert.equal(await requestsPanel.locator('option[value="added"]').count(),1);
   await requestsPanel.locator('[data-filter="status"]').selectOption("errors");
   assert.equal(await requestsPanel.locator(".m2-records > li").count(),1);
   await requestsPanel.locator('[data-filter="source"]').selectOption("cli");
@@ -228,10 +296,12 @@ try {
   await settings.waitForFunction(() => window.fixtureState.preferences.barOffset?.join(",") === "0,0");
   const pinnedBar = await open("bar",338,24,"context",{identity:{...fixture.identity,status:"pinned"}});
   await pinnedBar.locator('[data-route="context"][data-binding="pinned"]').waitFor();
-  assert.match(await pinnedBar.locator('[data-route="context"]').getAttribute("aria-label"), /已人工固定/);
+  assert.match(await pinnedBar.locator('[data-route="context"]').getAttribute("aria-label"), /已固定/);
   assert.equal(await pinnedBar.locator(".ccv-context-symbol > svg + svg").isVisible(),true);
   assert.equal(await pinnedBar.locator(".ccv-topbar").boundingBox().then(box=>box.height),24);
   await shot(pinnedBar,"08-标题区完整控制条.png");
+  await pinnedBar.locator('.ccv-rail-unpin').click();
+  await called(pinnedBar,'gate_unpin');
   pass("caption-settings","24 DIP 标题区控制条、人工固定图标、X/Y 偏移保存和重置");
 
   for (const width of [440,480,520,355]) {
@@ -241,6 +311,43 @@ try {
     await responsive.context().close();
   }
   pass("panel-widths","440、480、520 及窄宿主 355px，无横向页面滚动");
+  const control = await browser.newPage({viewport:{width:366,height:336}});
+  control.on('pageerror',error=>errors.push(error.message));
+  await control.route('**/*', entry=>entry.request().url().startsWith(new URL(url).origin) ? entry.continue() : entry.abort());
+  await control.addInitScript(() => {
+    window.controlCalls = [];
+    window.CCV_GATE = {surface:location.hash === '#notice' ? 'notice' : 'control'};
+    let state = 'paused';
+    window.CCV_PREVIEW = {invoke:async (name,args)=>{
+      if (name === 'gate_control_snapshot') return {state,preferences:{locale:'zh-CN'}};
+      if (name === 'gate_control_action') {
+        window.controlCalls.push(args.action);
+        if (args.action === 'resume') state = 'following';
+      }
+    }};
+  });
+  const controlUrl = new URL('control.html',url).toString();
+  await control.goto(controlUrl);
+  await control.getByText('已暂停会话采集',{exact:true}).waitFor();
+  await control.getByRole('button',{name:'恢复采集'}).click();
+  await control.getByText('已跟随 Codex',{exact:true}).waitFor();
+  await control.getByRole('button',{name:'打开工作台'}).click();
+  assert.deepEqual(await control.evaluate(()=>window.controlCalls),['resume','workspace']);
+  await control.goto(controlUrl+'#notice');
+  await control.reload();
+  await control.getByText('圆球已隐藏',{exact:true}).waitFor();
+  await control.getByRole('button',{name:'撤销'}).click();
+  assert.deepEqual(await control.evaluate(()=>window.controlCalls),['restore-orb']);
+  await control.close();
+  pass('control-render','控制面板状态、打开工作台、恢复采集与隐藏圆球撤销');
+  assert.deepEqual(await clipped(bar),[]);
+  const englishBar = await open('bar',338,24,'context',{preferences:{...fixture.preferences,locale:'en'}});
+  assert.deepEqual(await clipped(englishBar),[]);
+  const compactPin = await open('bar',218,24,'context',{barMode:'compact',identity:{...fixture.identity,status:'pinned'}});
+  await compactPin.locator('.ccv-rail-unpin').waitFor();
+  assert.deepEqual(await clipped(compactPin),[]);
+  await englishBar.context().close();
+  await compactPin.context().close();
   assert.deepEqual(errors,[]);
   console.log(JSON.stringify({scope:"production-renderer-with-synthetic-data",passed:true,checks,errors},null,2));
 } finally {

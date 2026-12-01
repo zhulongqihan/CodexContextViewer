@@ -8,12 +8,12 @@ Codex Context Viewer 是面向 Microsoft Store 版 Codex 的 Windows x64 独立�
 
 - **日常读数**涵盖上下文占用、长短周期额度快照、生成速度、累计 Token 与实时请求。
 - **工作台**的 12 个模块支持布局预设与自定义，覆盖上下文解剖、执行轨迹、模型对比、活动热力图和会话档案。费用卡独立展示参考 API 计价、缓存节省与缺价笔数。
-- **会话作用域**在可见文本唯一匹配后自动跟随。无法确认时显示未知，也可主动粘贴官方会话深链或从最近活跃会话中选择。
+- **会话跟随**在可见文本唯一匹配后自动更新。识别未完成时可看原因、搜索历史会话后固定，或直接粘贴官方会话深链。
 - **本机管理**支持简中、繁中和英文，可复制或导出脱敏诊断。安装、更新、回滚和卸载均由使用者明确触发。
 
 ### 截图
 
-以下界面全部使用合成数据。
+以下界面使用合成数据，展示 `main` 源码构建的界面。
 
 | 顶栏与六瓣圆球 | 紧凑浮层 |
 | --- | --- |
@@ -52,13 +52,13 @@ if ($actual -ine $expected) { throw 'SHA256 校验失败' }
 
 ## English
 
-Codex Context Viewer is an independent Windows x64 overlay and workbench for the Microsoft Store edition of Codex. Its compact title-bar readings, radial shortcuts, and side companion follow the active Codex window. The workbench provides 12 modules, configurable layouts, usage and cache accounting, execution traces, speed comparison, and activity history. The screenshots above are synthetic.
+Codex Context Viewer is an independent Windows x64 overlay and workbench for the Microsoft Store edition of Codex. Its compact title-bar readings, radial shortcuts, and side companion follow the active Codex window. The workbench provides 12 modules, configurable layouts, usage and cache accounting, execution traces, speed comparison, and activity history. The screenshots above show the source build on `main` with synthetic data.
 
 **Install** on Windows 11 x64 with WebView2 Runtime. Download the [v0.2.0 ZIP][zip] and [SHA256 file][sha], run the PowerShell check above, then extract the ZIP and open `Install.cmd`. The binaries are unsigned. Use the system tray to restore hidden Viewer controls. See the [User Guide](docs/使用指南.md) and [Release Notes](docs/Release-Notes-0.2.0.md) for updates, rollback, and data retention.
 
 **CLI and dashboard** use `ViewerCLI.cmd --help` from the install directory. `usage --period week --json` returns UTC-aligned usage, `monitor --once --json` returns a local sample, and `dashboard --port 0 --no-open` prints the temporary loopback URL. Press `Ctrl+C` to close the server.
 
-**Compatibility** was verified on Windows 11 x64 build 26200 and Microsoft Store `OpenAI.Codex` `26.1120.6357.0`. Viewer-owned windows provide attachment, docking, and the full workbench. The host composer, response footer, and native sidebar tabs are outside this integration. Normal operation reads supported local session records in read-only mode. An uncertain session stays unknown until a unique match or an explicit pin. Quota and timing reflect available logs, and estimated API costs are shown separately from subscription payments.
+**Compatibility** was verified on Windows 11 x64 build 26200 and Microsoft Store `OpenAI.Codex` `26.1120.6357.0`. Viewer-owned windows provide attachment, docking, and the full workbench. The host composer, response footer, and native sidebar tabs are outside this integration. Normal operation reads supported local session records in read-only mode. The panel explains when identification is paused, in progress, ambiguous, or timed out. You can find a chat by searching history or paste an official link to pin it. Quota and timing reflect available logs, and estimated API costs are shown separately from subscription payments.
 
 ## 从源码构建 / Build from source
 
@@ -74,9 +74,9 @@ $env:CCV_RUN_ROOT = Join-Path $env:LOCALAPPDATA 'CodexContextViewer-Dev'
 .\scripts\start-viewer.ps1 -Status
 ```
 
-`CCV_RUN_ROOT` 未设置时使用上述用户级目录。测试可使用同一目录下独立的合成记录。要保留窗口跟随并暂停会话采集，可在启动前设 `CCV_DISABLE_ROLLOUTS=1`。
+`CCV_RUN_ROOT` 未设置时使用上述用户级目录。测试使用独立的合成记录。再次运行启动脚本或左键点击托盘图标，可以打开 Viewer 控制面板。启动前设 `CCV_DISABLE_ROLLOUTS=1` 可暂停会话读取，在控制面板可手动恢复。
 
-`CCV_RUN_ROOT` defaults to the directory shown above. Tests use separate synthetic records. To follow windows with session collection disabled, set `CCV_DISABLE_ROLLOUTS=1` before launch.
+`CCV_RUN_ROOT` defaults to the directory shown above. Tests use separate synthetic records. Run the launcher again or left-click the tray icon to open Viewer controls. Set `CCV_DISABLE_ROLLOUTS=1` before launch to pause session collection, then resume it from the controls.
 
 ```powershell
 $testNode = Join-Path $env:CCV_RUN_ROOT 'browser-test'

@@ -5,6 +5,7 @@ import {createRequire} from 'node:module';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {displaySpeed,readHeat,speedCsv,timeRange} from '../../m1-view/analytics.mjs';
+import {quotaWindows} from '../../m1-view/quotas.mjs';
 
 const [output, modulePath, executablePath] = process.argv.slice(2);
 const {chromium} = createRequire(import.meta.url)(modulePath);
@@ -23,7 +24,16 @@ fixture.sessions = [
   {threadId:chats[0],project:'Viewer 工作台',preview:'检查索引的范围与遗漏条件',model:models[0],sampledAt:date(0),source:'desktop',totals:{totalTokens:1376000,estimatedUsd:3.75}},
   {threadId:chats[1],project:'示例项目',preview:'分离样本并校验时间口径',model:models[2],sampledAt:date(2),source:'cli',totals:{totalTokens:215000,estimatedUsd:null}},
 ];
-fixture.quotaAccounts=[{accountId:'acct-1',planType:'Pro',label:'本机账号 1',windows:[{pool:'codex',windowMinutes:10080,usedPercent:36,resetsAt:Math.round((now+7200000)/1000)}]}];
+fixture.quotaAccounts=[{accountId:'acct-1',planType:'Pro',label:'本机账号 1',sampledAt:new Date(now).toISOString(),windows:[
+  {pool:'codex',windowMinutes:10080,usedPercent:36,resetsAt:Math.round((now+7200000)/1000)},
+  {pool:'codex',windowMinutes:300,usedPercent:98,sampledAt:new Date(now-3600000).toISOString(),resetsAt:Math.round((now-60000)/1000)},
+]}];
+const quota = fixture.quotaAccounts[0];
+assert.equal(quotaWindows(quota, 'auto', now)[0].remaining, 64);
+assert.deepEqual(quotaWindows(quota, 'both', now).map(row => row.state), ['stale', 'current']);
+assert.equal(quotaWindows(quota, 'short', now)[0].sampledAt, now - 3600000);
+assert.equal(quotaWindows(quota, 'week', now + 900001)[0].state, 'stale');
+assert.equal(quotaWindows({windows: []}, 'week', now)[0].state, 'missing');
 fixture.tools=[{name:'exec_command',count:51},{name:'apply_patch',count:24}];
 fixture.commands=[{name:'git',count:29},{name:'cargo',count:19}];
 fixture.skills=[{name:'playwright',count:5},{name:'verification-before-completion',count:2}];
@@ -39,7 +49,7 @@ assert.match(speedCsv([{model:'=1+1',value:42,count:1}],speedState,'reported-rat
 const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><link rel="stylesheet" href="daily.css"><link rel="stylesheet" href="analytics.css"><style>html,body{height:auto;overflow:visible;background:var(--raised)}main{max-width:1080px;margin:0 auto;padding:28px;color:var(--text);font:14px/1.5 'Segoe UI','Microsoft YaHei UI',sans-serif}</style><main id="content"></main><script type="module" src="fixture.mjs"></script></html>`;
 const script = `import {mountAnalytics} from './analytics.mjs';const data=${JSON.stringify(fixture)};const root=document.querySelector('#content');
 window.testCalls=[];window.showRoute=(route,state)=>mountAnalytics(root,{route,data,state,onOpenThread:id=>testCalls.push(['thread',id]),onSettings:patch=>{testCalls.push(['settings',patch]);return patch;},onExport:csv=>{testCalls.push(['export',csv]);return {path:'F:/Viewer/evidence/speed.csv'};}});window.showRoute('speed');`;
-const paths = new Set(['daily.css','analytics.css','analytics.mjs']);
+const paths = new Set(['daily.css','analytics.css','analytics.mjs','quotas.mjs']);
 const server = createServer(async(request,response)=>{
   const name=request.url.slice(1);
   if(!name){response.setHeader('Content-Type','text/html; charset=utf-8');response.end(html);return;}
@@ -99,6 +109,9 @@ try {
 
   await page.evaluate(()=>showRoute('quota'));
   assert.match(await page.locator('tbody').innerText(),/64%/);
+  const expired = page.locator('[data-quota-state="stale"]');
+  assert.match(await expired.innerText(),/已过期/);
+  assert.doesNotMatch(await expired.innerText(),/2%/);
   await page.locator('details summary').click();
   await page.locator('[name="amount"]').fill('0');
   await page.locator('[data-form="subscription"] button[type="submit"]').click();

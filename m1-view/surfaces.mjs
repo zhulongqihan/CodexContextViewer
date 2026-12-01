@@ -1,3 +1,6 @@
+import { connectionStatus } from './connection.mjs';
+import { quotaWindows } from './quotas.mjs';
+
 const labels = {
   "zh-CN": {
     orbQueued: "请求排队中", orbWaiting: "等待首字", orbRunning: "回合进行中", orbStreaming: "流式生成中", orbElapsed: "已用时",
@@ -5,7 +8,8 @@ const labels = {
     cli: "命令行", settings: "设置", more: "更多", shortcuts: "快捷入口", orb: "悬浮圆球", orbit: "六项快捷入口",
     expand: "展开快捷入口", collapse: "收起快捷入口", dragHint: "拖动移动，右键管理", close: "关闭",
     restoreOrb: "显示悬浮圆球", hideOrb: "隐藏悬浮圆球", exit: "退出 Viewer", history: "详情与历史", cache: "缓存命中",
-    unknown: "未知", remaining: "剩余", occupied: "占用", past: "历史快照", weekly: "周", short: "短周期", requestUnit: "次", firstToken: "首字", following: "自动跟随中", pinned: "已人工固定",
+    unknown: "暂无数据", remaining: "剩余", occupied: "占用", past: "已过期", weekly: "周", short: "短周期", requestUnit: "次", firstToken: "首字", following: "自动跟随中", pinned: "已固定",
+    quotaLeft:"额度余", weekLeft:"周余", shortLeft:"短余", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢复自动跟随", sampled:"上次采样", notRecorded:"未记录", openFailed:"未打开", actionFailed:"未打开，请切回 Codex 重试", drag:"拖动圆球", orbShortQueued:"排队", orbShortWaiting:"等首字", orbShortRunning:"运行中", orbShortStreaming:"生成中",
   },
   "zh-TW": {
     orbQueued: "請求排隊中", orbWaiting: "等待首字", orbRunning: "回合進行中", orbStreaming: "串流生成中", orbElapsed: "已用時",
@@ -13,7 +17,8 @@ const labels = {
     cli: "命令列", settings: "設定", more: "更多", shortcuts: "快速入口", orb: "懸浮圓球", orbit: "六項快速入口",
     expand: "展開快速入口", collapse: "收合快速入口", dragHint: "拖曳移動，按右鍵管理", close: "關閉",
     restoreOrb: "顯示懸浮圓球", hideOrb: "隱藏懸浮圓球", exit: "結束 Viewer", history: "詳細資料與歷史", cache: "快取命中",
-    unknown: "未知", remaining: "剩餘", occupied: "占用", past: "歷史快照", weekly: "週", short: "短週期", requestUnit: "次", firstToken: "首字", following: "自動跟隨中", pinned: "已手動固定",
+    unknown: "暫無資料", remaining: "剩餘", occupied: "佔用", past: "已過期", weekly: "週", short: "短週期", requestUnit: "次", firstToken: "首字", following: "自動跟隨中", pinned: "已固定",
+    quotaLeft:"額度餘", weekLeft:"週餘", shortLeft:"短餘", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢復自動跟隨", sampled:"上次採樣", notRecorded:"未記錄", openFailed:"未開啟", actionFailed:"未開啟，請切回 Codex 再試", drag:"拖曳圓球", orbShortQueued:"排隊", orbShortWaiting:"等首字", orbShortRunning:"執行中", orbShortStreaming:"生成中",
   },
   en: {
     orbQueued: "Request queued", orbWaiting: "Waiting for first token", orbRunning: "Turn in progress", orbStreaming: "Streaming", orbElapsed: "Elapsed",
@@ -21,7 +26,8 @@ const labels = {
     cli: "Command line", settings: "Settings", more: "More", shortcuts: "Quick actions", orb: "Floating ring", orbit: "Six quick actions",
     expand: "Show shortcuts", collapse: "Close shortcuts", dragHint: "Drag to move, right-click to manage", close: "Close",
     restoreOrb: "Show floating ring", hideOrb: "Hide floating ring", exit: "Exit Viewer", history: "Details and history", cache: "Cache hits",
-    unknown: "Unknown", remaining: "remaining", occupied: "used", past: "Historical snapshot", weekly: "Weekly", short: "Short", requestUnit: "requests", firstToken: "first token", following: "Following automatically", pinned: "Pinned manually",
+    unknown: "No data yet", remaining: "remaining", occupied: "used", past: "Expired", weekly: "Weekly", short: "Short", requestUnit: "requests", firstToken: "first token", following: "Following automatically", pinned: "Pinned",
+    quotaLeft:"Quota left", weekLeft:"Week left", shortLeft:"Short left", contextUsed:"Ctx used", unpin:"Unpin", unpinHint:"Unpin and follow active chat", sampled:"Last sampled", notRecorded:"Not recorded", openFailed:"Try again", actionFailed:"Could not open. Return to Codex and try again.", drag:"Move floating ring", orbShortQueued:"Queue", orbShortWaiting:"Wait", orbShortRunning:"Run", orbShortStreaming:"Live",
   },
 };
 
@@ -52,6 +58,7 @@ const shapes = {
   external: '<path d="M14 5h5v5m0-5-7 7m7 2v3a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h3"/>',
   alert: '<path d="M12 4 3.5 19h17L12 4Zm0 6v4m0 2.5h.01"/>',
   information: '<circle cx="12" cy="12" r="8"/><path d="M12 11v5m0-8h.01"/>',
+  grip: '<circle cx="5" cy="12" r=".9"/><circle cx="12" cy="12" r=".9"/><circle cx="19" cy="12" r=".9"/>',
 };
 
 export function icon(name) {
@@ -59,7 +66,8 @@ export function icon(name) {
 }
 
 const fullRoutes = Object.freeze(["quota", "context", "speed", "tokens", "requests", "cli", "settings", "more"]);
-const compactRoutes = Object.freeze(["quota", "context", "speed", "tokens", "more"]);
+const compactRoutes = Object.freeze(["quota", "context", "more"]);
+const numericRoutes = new Set(["quota", "context", "speed", "tokens"]);
 const menuRoutes = Object.freeze(["quota", "context", "history", "speed", "tokens", "requests", "cache", "cli", "settings"]);
 export const orbitalRoutes = Object.freeze(["context", "quota", "tokens", "speed", "requests", "cli"]);
 
@@ -75,21 +83,6 @@ export function t(key, locale = "zh-CN") { return word(locale, key); }
 
 function isNumber(value) { return typeof value === "number" && Number.isFinite(value) && value >= 0; }
 
-function quotaCycle(window) {
-  if (window.cycle === "week" || window.windowMinutes === 10080) return "week";
-  if (window.cycle === "short" || (isNumber(window.windowMinutes) && window.windowMinutes > 0 && window.windowMinutes < 10080)) return "short";
-  return null;
-}
-
-export function pickQuota(windows, period) {
-  if (!Array.isArray(windows)) return null;
-  const selected = windows.filter(item => item && isNumber(item.usedPercent) && item.usedPercent <= 100 &&
-    ((period !== "short" && period !== "week") || quotaCycle(item) === period));
-  return selected.sort((a, b) => b.usedPercent - a.usedPercent || resetOrder(a) - resetOrder(b))[0] ?? null;
-}
-
-function resetOrder(item) { return isNumber(item.resetsAt) ? item.resetsAt : Infinity; }
-
 function level(percent) { return percent >= 90 ? "critical" : percent >= 75 ? "caution" : "good"; }
 
 const formatters = new Map(Object.keys(labels).map(locale => [locale, {
@@ -99,10 +92,15 @@ const formatters = new Map(Object.keys(labels).map(locale => [locale, {
 }]));
 const railTokens = new Intl.NumberFormat("en", { notation: "compact", maximumSignificantDigits: 3 });
 
+function sampleText(stamp, locale) {
+  return isNumber(stamp) && stamp <= 8.64e15 ? new Intl.DateTimeFormat(locale, { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit' }).format(stamp) : word(locale,'notRecorded');
+}
+
 export function readingModel(snapshot, prefs = {}) {
   const locale = Object.hasOwn(labels, prefs.locale) ? prefs.locale : "zh-CN";
   const identity = snapshot?.identity;
-  const connected = identity?.status === "bound" || identity?.status === "pinned";
+  const connection = connectionStatus(snapshot, locale);
+  const connected = ['bound','pinned'].includes(connection.key);
   const usage = connected ? identity.usage : null;
   const activity = connected ? identity.activity : null;
   const quota = connected ? identity.quota : null;
@@ -110,21 +108,24 @@ export function readingModel(snapshot, prefs = {}) {
   for (const route of ["context", "quota", "tokens", "speed", "requests"]) {
     model[route] = { value: "—", fraction: null, level: "unknown", detail: word(locale, "unknown") };
   }
+  model.context.label = word(locale,'contextUsed');
+  if (!connected) model.context.detail = connection.label;
+  model.quota.label = word(locale,'quotaLeft');
   const { whole, abbreviated, decimal } = formatters.get(locale);
   if (isNumber(usage?.contextTokens) && isNumber(usage?.contextWindow) && usage.contextWindow > 0) {
     const ratio = 100 * usage.contextTokens / usage.contextWindow;
-    model.context = { value: `${Math.round(ratio)}%`, fraction: Math.min(1, ratio / 100), level: level(ratio),
+    model.context = { label: model.context.label, value: `${Math.round(ratio)}%`, fraction: Math.min(1, ratio / 100), level: level(ratio),
       detail: `${whole.format(usage.contextTokens)} / ${whole.format(usage.contextWindow)} · ${Math.round(ratio)}% ${word(locale, "occupied")}` };
   }
 
-  const quotaWindow = pickQuota(quota?.windows, prefs.quotaPeriod);
-  if (quotaWindow) {
-    const remaining = 100 - quotaWindow.usedPercent;
-    const cycle = quotaCycle(quotaWindow);
-    const expired = isNumber(quotaWindow.resetsAt) && quotaWindow.resetsAt <= Date.now() / 1000;
-    const detail = `${cycle ? `${word(locale, cycle === "week" ? "weekly" : "short")} · ` : ""}${Math.round(remaining)}% ${word(locale, "remaining")}`;
-    model.quota = { value: `${Math.round(remaining)}%`, fraction: remaining / 100,
-      level: expired ? "historical" : level(quotaWindow.usedPercent), detail: expired ? `${detail} · ${word(locale, "past")}` : detail };
+  const window = quotaWindows(quota, prefs.quotaPeriod === 'both' ? 'auto' : prefs.quotaPeriod ?? 'auto')[0];
+  if (window?.state !== 'missing' && isNumber(window?.remaining)) {
+    const label = word(locale, window.cycle === 'week' ? 'weekLeft' : window.cycle === 'short' ? 'shortLeft' : 'quotaLeft');
+    const value = `${Math.round(window.remaining)}%`;
+    const sampled = `${word(locale, 'sampled')} ${sampleText(window.sampledAt,locale)}`;
+    model.quota = window.state === 'current'
+      ? { label:model.quota.label, compactLabel:label, value, fraction: window.remaining / 100, level: level(100-window.remaining), detail: `${label} ${value} · ${sampled}` }
+      : { label:model.quota.label, compactLabel:label, value:word(locale,'past'), fraction:null, level:'historical', detail:`${label} · ${word(locale,'past')} · ${sampled}` };
   }
   if (isNumber(usage?.totalTokens)) {
     model.tokens = { value: railTokens.format(usage.totalTokens), level: "good", detail: `${whole.format(usage.totalTokens)} Token` };
@@ -158,7 +159,8 @@ export function orbRunModel(snapshot, locale = "zh-CN", now = Date.now()) {
   const rate = phase === "streaming" && isNumber(turn.tokensPerSecond)
     ? Math.round(turn.tokensPerSecond) : null;
   const title = word(locale, phase === "queued" ? "orbQueued" : phase === "waiting-first-token" ? "orbWaiting" : phase === "streaming" ? "orbStreaming" : "orbRunning");
-  return { value: rate === null ? time : String(rate), fraction: .28, level: "live", detail: `${title} · ${rate === null ? `${word(locale, "orbElapsed")} ${time}` : `${rate} tok/s`}` };
+  const short = word(locale, phase === 'queued' ? 'orbShortQueued' : phase === 'waiting-first-token' ? 'orbShortWaiting' : phase === 'streaming' ? 'orbShortStreaming' : 'orbShortRunning');
+  return { short, detail: `${title} · ${rate === null ? `${word(locale, "orbElapsed")} ${time}` : `${rate} tok/s`}` };
 }
 
 function ring(sizeClass) {
@@ -204,6 +206,12 @@ export function createBar(root, api) {
   root.setAttribute("role", "toolbar");
   let currentMode;
   let controls = [];
+  const unpin = actionButton(document,'ccv-rail-button ccv-rail-unpin','<span></span>');
+  unpin.hidden = true;
+  unpin.addEventListener('click',async () => {
+    try { await api.invoke('gate_unpin'); }
+    catch { unpin.title = word(localPrefs(api).locale,'actionFailed'); }
+  });
 
   function update(snapshot) {
     const prefs = localPrefs(api);
@@ -213,29 +221,40 @@ export function createBar(root, api) {
       root.dataset.variant = mode;
       root.hidden = mode === "hidden";
       controls = barRoutes(mode).map(route => {
-        const metric = compactRoutes.includes(route) && route !== "more";
+        const metric = numericRoutes.has(route);
         const symbol = route === "quota" || route === "context" ? ring("ccv-small-ring") : icon(route);
         const visual = route === "context" ? `<span class="ccv-context-symbol">${symbol}${icon("pin")}</span>` : symbol;
         const button = actionButton(document, `ccv-rail-button${metric ? " ccv-rail-metric" : ""}`,
-          visual + (metric ? '<span class="ccv-rail-reading"></span>' : ""));
+          visual + (metric ? '<span class="ccv-rail-label"></span><span class="ccv-rail-reading"></span>' : ""));
         button.dataset.route = route;
         button.addEventListener("click", () => run(() => api.navigate(route)));
         if (metric) button.addEventListener("contextmenu", event => event.preventDefault());
-        return { route, button, value: button.querySelector(".ccv-rail-reading") };
+        return { route, button, label:button.querySelector('.ccv-rail-label'), value: button.querySelector(".ccv-rail-reading") };
       });
-      root.replaceChildren(...controls.map(item => item.button));
+      const nodes = controls.map(item=>item.button);
+      const context = controls.findIndex(item=>item.route === 'context');
+      if (context >= 0) nodes.splice(context + 1,0,unpin);
+      root.replaceChildren(...nodes);
     }
     root.setAttribute("aria-label", word(prefs.locale, "shortcuts"));
     const readings = readingModel(snapshot, prefs);
-    for (const { route, button, value } of controls) {
+    const connection = connectionStatus(snapshot,prefs.locale);
+    root.dataset.connection = connection.key;
+    unpin.hidden = connection.key !== 'pinned';
+    text(unpin.querySelector('span'),word(prefs.locale,'unpin'));
+    describe(unpin,`${word(prefs.locale,'pinned')} · ${word(prefs.locale,'unpinHint')}`);
+    for (const { route, button, value, label } of controls) {
       const reading = readings[route];
       const binding = route === "context" ? snapshot?.identity?.status : null;
-      const mode = binding === "pinned" ? "pinned" : binding === "bound" ? "following" : null;
+      const bindingMode = binding === "pinned" ? "pinned" : binding === "bound" ? "following" : null;
       if (route === "context") button.dataset.binding = binding ?? "unknown";
       const title = word(prefs.locale, route);
-      describe(button, mode ? `${title} · ${word(prefs.locale, mode)}` : title, value ? reading : null);
+      describe(button, bindingMode ? `${title} · ${word(prefs.locale, bindingMode)}` : title, value ? reading : route === 'more' ? {detail:connection.label} : null);
       if (value) {
-        text(value, reading.value);
+        const awaiting = route === 'context' && !['bound','pinned'].includes(connection.key);
+        label.hidden = awaiting || !reading.label;
+        text(label,(mode === 'compact' ? reading.compactLabel : null) ?? reading.label ?? '');
+        text(value,awaiting ? connection.short : reading.value);
         paintRing(button, reading);
       }
     }
@@ -249,9 +268,14 @@ export function createOrb(root, api) {
   const document = root.ownerDocument;
   root.classList.add("ccv-orbit");
   root.setAttribute("role", "group");
-  const center = actionButton(document, "ccv-orbit-center", `${ring("ccv-center-ring")}<span class="ccv-center-reading"></span><span class="ccv-center-close">${icon("close")}</span>`);
+  const center = actionButton(document, "ccv-orbit-center", `${ring("ccv-center-ring")}<span class="ccv-center-reading"></span><span class="ccv-center-state" aria-hidden="true"></span><span class="ccv-center-close">${icon("close")}</span>`);
   center.setAttribute("aria-controls", "ccv-orbit-petals");
   const centralValue = center.querySelector(".ccv-center-reading");
+  const centralState = center.querySelector('.ccv-center-state');
+  const grip = document.createElement('span');
+  grip.className = 'ccv-orbit-grip';
+  grip.innerHTML = icon('grip');
+  grip.setAttribute('aria-hidden','true');
   const petals = document.createElement("div");
   petals.className = "ccv-orbit-petals";
   petals.id = "ccv-orbit-petals";
@@ -264,10 +288,18 @@ export function createOrb(root, api) {
   let inFlight = false;
   let lastSnapshot;
   let activePetal = null;
-  let preview = "context";
-  let previewUntil = 0;
   let pointer = null;
-  let ignoreClick = false;
+  let failed = false;
+
+  async function openRoute(route) {
+    try {
+      await api.navigate(route);
+      failed = false;
+      expanded = false;
+      updateLabel(null);
+    } catch { failed = true; }
+    paint();
+  }
 
   const entries = orbitalRoutes.map(route => {
     const button = actionButton(document, "ccv-orbit-petal", icon(route));
@@ -276,43 +308,40 @@ export function createOrb(root, api) {
     button.addEventListener("pointerleave", () => updateLabel(button === document.activeElement ? route : null));
     button.addEventListener("focus", () => updateLabel(route));
     button.addEventListener("blur", () => updateLabel(button.matches(":hover") ? route : null));
-    button.addEventListener("click", () => run(async () => {
-      preview = route;
-      previewUntil = Date.now() + 3000;
-      await change(false);
-      await api.navigate(route);
-    }));
+    button.addEventListener("click", () => void openRoute(route));
     if (route === "cli") button.addEventListener("contextmenu", event => {
       event.preventDefault();
       event.stopPropagation();
-      run(async () => { await change(false); await api.navigate("settings"); });
+      void openRoute('settings');
     });
     return button;
   });
   petals.append(...entries);
-  root.replaceChildren(center, petals, tag);
+  root.replaceChildren(center, grip, petals, tag);
 
   function updateLabel(route) {
     activePetal = route;
-    tag.hidden = !route || !expanded;
-    if (route) text(tag, word(api.locale?.(), route));
+    tag.hidden = !expanded || (!route && !failed);
+    if (route || failed) text(tag, word(api.locale?.(), failed ? 'openFailed' : route));
   }
 
   function paint() {
     const prefs = localPrefs(api);
     const model = readingModel(lastSnapshot, prefs);
-    const route = expanded && activePetal ? activePetal : Date.now() < previewUntil ? preview : "context";
     const dynamic = !expanded ? orbRunModel(lastSnapshot,prefs.locale) : null;
-    const reading = dynamic || model[route] || model.context;
+    const reading = model.context;
+    const connection = connectionStatus(lastSnapshot,prefs.locale);
     root.setAttribute("aria-label", word(prefs.locale, "orb"));
     petals.setAttribute("aria-label", word(prefs.locale, "orbit"));
     center.setAttribute("aria-expanded", String(expanded));
-    describe(center, word(prefs.locale, expanded ? "collapse" : "expand"), reading);
-    if (!expanded) center.title += ` · ${word(prefs.locale, "dragHint")}`;
+    describe(center,word(prefs.locale,expanded ? 'collapse' : 'expand'),{detail:[reading.detail,dynamic?.detail,failed ? word(prefs.locale,'actionFailed') : null].filter(Boolean).join(' · ')});
+    grip.title = word(prefs.locale,'drag');
     root.dataset.expanded = String(expanded);
     petals.hidden = !expanded;
     updateLabel(activePetal);
-    text(centralValue, route === "cli" && !dynamic ? "CLI" : reading.value);
+    text(centralValue,reading.value);
+    text(centralState,failed ? word(prefs.locale,'openFailed') : dynamic?.short ?? (connection.key === 'paused' ? connection.short : ''));
+    root.dataset.activity = dynamic ? 'active' : '';
     paintRing(center, reading);
     entries.forEach((button, index) => {
       const key = orbitalRoutes[index];
@@ -326,7 +355,9 @@ export function createOrb(root, api) {
     if (!next) updateLabel(null);
     inFlight = true;
     paint();
-    try { await api.action("toggle-orb"); } finally { inFlight = false; }
+    try { await api.action("toggle-orb"); failed = false; }
+    catch { expanded = !next; failed = true; }
+    finally { inFlight = false; paint(); }
   }
 
   function closeTransient() {
@@ -337,10 +368,9 @@ export function createOrb(root, api) {
   }
 
   center.addEventListener("click", event => {
-    if (ignoreClick) { event.preventDefault(); return; }
     run(async () => {
       if (lastSnapshot?.orbNarrow) {
-        await api.navigate("more");
+        await openRoute('more');
         return;
       }
       const willOpen = !expanded;
@@ -350,8 +380,9 @@ export function createOrb(root, api) {
   });
   center.addEventListener("contextmenu", event => {
     event.preventDefault();
-    run(async () => { await change(false); await api.navigate("orb-menu"); });
+    void openRoute('orb-menu');
   });
+  grip.addEventListener('contextmenu',event=>{ event.preventDefault(); void openRoute('orb-menu'); });
   root.addEventListener("keydown", event => {
     if (event.key === "Escape" && closeTransient()) {
       event.preventDefault();
@@ -365,39 +396,24 @@ export function createOrb(root, api) {
     if (target !== null) { event.preventDefault(); entries[target].focus({ preventScroll: true }); }
   });
 
-  center.addEventListener("pointerdown", event => {
+  grip.addEventListener("pointerdown", event => {
     if (event.button !== 0 || pointer) return;
-    pointer = { id: event.pointerId, x: event.screenX, y: event.screenY, moved: false,
-      task: run(() => api.action("drag-start", event)) };
-    center.setPointerCapture?.(event.pointerId);
-  });
-  center.addEventListener("pointermove", event => {
-    const drag = pointer;
-    if (!drag || drag.id !== event.pointerId) return;
-    if (!drag.moved && Math.hypot(event.screenX - drag.x, event.screenY - drag.y) > 5) {
-      drag.moved = true;
-      expanded = false;
-      updateLabel(null);
-      paint();
-    }
+    pointer = { id:event.pointerId, task:run(()=>api.action('drag-start',event)) };
+    grip.setPointerCapture?.(event.pointerId);
   });
   function finishDrag(event) {
     const drag = pointer;
     if (!drag || drag.id !== event.pointerId) return;
     pointer = null;
-    if (drag.moved) {
-      ignoreClick = true;
-      setTimeout(() => { ignoreClick = false; }, 0);
-    }
     drag.task.then(() => run(() => api.action("drag-end", event)));
   }
-  center.addEventListener("pointerup", finishDrag);
-  center.addEventListener("pointercancel", finishDrag);
-  center.addEventListener("lostpointercapture", finishDrag);
+  grip.addEventListener("pointerup", finishDrag);
+  grip.addEventListener("pointercancel", finishDrag);
+  grip.addEventListener("lostpointercapture", finishDrag);
 
   function update(snapshot) {
     lastSnapshot = snapshot;
-    if (typeof snapshot?.expanded === "boolean" && !inFlight && !pointer?.moved) expanded = snapshot.expanded;
+    if (typeof snapshot?.expanded === "boolean" && !inFlight) expanded = snapshot.expanded;
     root.hidden = localPrefs(api).orbVisible === false;
     paint();
   }

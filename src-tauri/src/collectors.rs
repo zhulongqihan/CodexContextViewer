@@ -35,6 +35,11 @@ const LIVE_FIRST_BYTES: usize = 6 * 1024;
 const LIVE_MESSAGE_EDGE: usize = 5 * 1024;
 const LIVE_MAX_MESSAGES: usize = 128;
 
+pub(crate) fn quota_sample_current(sample: Option<&str>, reset: Option<u64>, now: u64) -> bool {
+    sample.and_then(unix_seconds).is_some_and(|seconds| seconds <= now && now - seconds <= 900)
+        && reset.is_some_and(|at| at > now)
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaSnapshot {
@@ -157,6 +162,13 @@ pub struct SessionSnapshot {
     pub compaction_records: u64,
     pub generation: u64,
     pub fingerprint_epoch: u64,
+}
+
+impl SessionSnapshot {
+    pub fn project_label(&self) -> Option<String> {
+        self.activity.cwd.as_deref().and_then(|cwd| Path::new(cwd).file_name())
+            .and_then(|name| name.to_str()).and_then(activity::recent_preview)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize)]
@@ -888,6 +900,12 @@ impl Collector {
     pub fn active_seeding_pending(&self) -> bool {
         self.last_scan.is_none() || self.pending.iter().any(|id| self.active.contains(id))
     }
+
+    pub fn history_indexing(&self) -> bool {
+        self.last_scan.is_none() || !self.pending.is_empty()
+    }
+
+    pub fn candidate_count(&self) -> usize { self.catalog.len() }
 
     pub fn live_can_bind(&self, id: &str) -> bool {
         self.catalog.get(id).zip(self.tails.get(id))

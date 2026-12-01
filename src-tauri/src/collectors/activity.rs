@@ -1064,8 +1064,7 @@ pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnap
     let sampled_at = archive.first().and_then(|session| session.activity.sampled_at.as_deref());
     let archive:Vec<_>=archive.iter().take(MAX_ARCHIVE_ROWS).map(|session| {
         let data=&session.activity;
-        let project=data.cwd.as_deref().and_then(|cwd|Path::new(cwd).file_name()).and_then(|name|name.to_str())
-            .and_then(|label|recent_preview(label));
+        let project=session.project_label();
         json!({"threadId":session.thread_id,"project":project,"preview":session.recent_preview,"sampledAt":data.sampled_at,
             "model":data.model,"source":data.session_source,"accountId":data.account_id,"totals":data.totals})
     }).collect();

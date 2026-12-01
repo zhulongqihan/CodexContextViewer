@@ -1,20 +1,25 @@
 import assert from 'node:assert/strict';
-import { ledgerSummary, panelRoute, quotaProjection, referencePrice, requestSelection, usageSummary } from '../../m1-view/panel.mjs';
+import { ledgerSummary, panelRoute, referencePrice, requestSelection, usageSummary } from '../../m1-view/panel.mjs';
+import { quotaWindows } from '../../m1-view/quotas.mjs';
 
 assert.deepEqual(panelRoute('quota'), { route: 'quota', tab: 'quota' });
-assert.deepEqual(panelRoute('requests'), { route: 'requests', tab: 'context' });
+assert.deepEqual(panelRoute('requests'), { route: 'requests', tab: 'tokens' });
 assert.deepEqual(panelRoute('speed'), { route: 'speed', tab: 'speed' });
-assert.deepEqual(panelRoute('cache'), { route: 'tokens', tab: 'context' });
+assert.deepEqual(panelRoute('cache'), { route: 'tokens', tab: 'tokens' });
 assert.deepEqual(panelRoute('unknown'), { route: 'context', tab: 'context' });
 
 const now = Date.parse('2026-12-01T04:00:00Z');
 const short = { cycle: 'short', windowMinutes: 300, usedPercent: 0, resetsAt: now / 1000 + 3600 };
 const week = { cycle: 'week', windowMinutes: 10080, usedPercent: 81, resetsAt: now / 1000 + 86400 };
-assert.deepEqual(quotaProjection({ windows: [short, week] }, 'auto'), [week]);
-assert.deepEqual(quotaProjection({ windows: [short] }, 'both'), [short, null]);
-assert.deepEqual(quotaProjection({ windows: [week] }, 'short'), [null]);
-assert.deepEqual(quotaProjection({ windows: [{ ...week, usedPercent: null }, short] }, 'auto'), [short]);
-assert.deepEqual(quotaProjection({ windows: [{ ...week, usedPercent: 0 }, short] }, 'auto'), [short]);
+const quota = (windows, period) => quotaWindows({ windows, sampledAt: new Date(now - 1000).toISOString() }, period, now);
+assert.deepEqual(quota([short, week], 'auto').map(row => [row.cycle,row.state,row.remaining]), [['week','current',19]]);
+assert.deepEqual(quota([short], 'both').map(row => [row.cycle,row.state]), [['short','current'],['week','missing']]);
+assert.deepEqual(quota([week], 'short').map(row => [row.cycle,row.state]), [['short','missing']]);
+assert.equal(quota([{ ...week, usedPercent: null }, short], 'auto')[0].cycle, 'short');
+assert.equal(quota([{ ...week, usedPercent: 0 }, short], 'auto')[0].cycle, 'short');
+const expired = { ...short, usedPercent: 98, resetsAt: now / 1000 - 1 };
+assert.equal(quota([expired, week], 'auto')[0].cycle, 'week');
+assert.deepEqual(quota([expired, week], 'short').map(row=>[row.state,row.sampledAt]),[['stale',now - 1000]]);
 
 const rows = [
   { at: '2026-12-01T02:00:00Z', source: 'desktop', account: null, status: 'succeeded', totalTokens: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, estimatedUsd: 0 },

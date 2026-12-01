@@ -1,0 +1,44 @@
+const messages = {
+  waiting: ['等待打开 Codex','等待開啟 Codex','Waiting for Codex','等待 Codex','等待 Codex','Waiting',null],
+  background: ['切回 Codex 继续识别','切回 Codex 繼續辨識','Return to Codex to continue','切回 Codex','切回 Codex','Codex inactive',null],
+  paused: ['已暂停会话采集','已暫停對話擷取','Session collection paused','已暂停','已暫停','Paused','resume'],
+  indexing: ['正在整理本地会话记录','正在整理本機對話記錄','Indexing local chats','索引中','索引中','Indexing','choose'],
+  identifying: ['正在识别当前对话','正在辨識目前對話','Identifying this chat','识别中','辨識中','Identifying','choose'],
+  ambiguous: ['发现相似对话','找到相似對話','Found similar chats','相似对话','相似對話','Similar chats','choose'],
+  timeout: ['识别超时，可重试或选择会话','辨識逾時，可重試或選擇對話','Identification timed out','已超时','已逾時','Timed out','retry'],
+  unavailable: ['暂时读不到本地会话记录','暫時讀不到本機對話記錄','Local chat records unavailable','读取失败','讀取失敗','Unavailable','retry'],
+  pinning: ['正在查找要固定的会话','正在尋找要固定的對話','Finding the chat to pin','核对中','核對中','Verifying',null],
+  'pin-unavailable': ['暂时找不到要固定的会话','暫時找不到要固定的對話','Chat to pin is unavailable','未固定','未固定','Not pinned','choose'],
+  bound: ['自动跟随中','自動跟隨中','Following current chat','已跟随','已跟隨','Following',null],
+  pinned: ['已固定会话','已固定對話','Chat pinned','已固定','已固定','Pinned',null],
+};
+
+const actions = {
+  resume: ['恢复采集','恢復擷取','Resume'],
+  choose: ['选择会话','選擇對話','Choose chat'],
+  retry: ['重新识别','重新辨識','Try again'],
+};
+
+function stateOf(snapshot, identity) {
+  const reason = identity.reason ?? '';
+  if (snapshot?.rolloutsDisabled || snapshot?.collectionStatus === 'paused' || reason === 'read-only-source-disabled') return 'paused';
+  if (identity.status === 'pinned' || identity.status === 'bound') return identity.status;
+  if (reason === 'no-confirmed-codex-window' && snapshot?.status === 'passive-visible' && snapshot.generation > 0) return 'background';
+  if (reason === 'no-confirmed-codex-window' || reason === 'no-codex-window') return 'waiting';
+  if (reason === 'fixed-record-unavailable') return 'pin-unavailable';
+  if (reason === 'pin-verification-pending' || identity.pinTarget) return 'pinning';
+  if (/ambiguous|not-unique|multiple-match/.test(reason)) return 'ambiguous';
+  if (/timeout|budget-exceeded/.test(reason)) return 'timeout';
+  if (/coverage-incomplete|indexing/.test(reason) || identity.status === 'indexing' || snapshot?.collectionStatus === 'indexing') return 'indexing';
+  if (/unavailable|read-failed/.test(reason) || ['error','failed'].includes(identity.status) || snapshot?.collectionStatus === 'unavailable') return 'unavailable';
+  return 'identifying';
+}
+
+export function connectionStatus(snapshot, locale = 'zh-CN') {
+  const identity = snapshot?.identity ?? snapshot ?? {};
+  const column = locale === 'en' ? 2 : locale === 'zh-TW' ? 1 : 0;
+  const key = stateOf(snapshot, identity);
+  const words = messages[key];
+  const action = words[6];
+  return { key, label: words[column], short: words[column + 3], action, actionLabel: actions[action]?.[column] };
+}

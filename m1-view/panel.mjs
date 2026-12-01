@@ -1,12 +1,30 @@
 import { createReleaseSettings } from './m4-settings.mjs';
 import { releaseLabel } from './m4-labels.mjs';
+import { connectionStatus } from './connection.mjs';
+import { quotaWindows } from './quotas.mjs';
 
-const TAB_ROUTES = ['context', 'speed', 'models', 'quota'];
-const DETAIL_ROUTES = new Set(['tokens', 'requests', 'history', 'cli', 'settings']);
+const TAB_ROUTES = ['context', 'quota', 'tokens', 'speed'];
+const TAB_LABELS = { context:'chatTab', quota:'quotaTab', tokens:'usageTab', speed:'speedTab' };
+const DETAIL_ROUTES = new Set(['requests', 'history', 'cli']);
 const GUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const TABLE_PAGE = 8;
 
 const copy = {
+  chatTab:['会话','對話','Chat'], quotaTab:['额度','額度','Quota'], usageTab:['用量','用量','Usage'], speedTab:['速度','速度','Speed'],
+  moreActions:['更多','更多','More'], workspaceHome:['打开工作台','開啟工作台','Open workspace'],
+  quotaRemaining:['剩余额度','剩餘額度','Quota left'], contextLeft:['还可用 {value} Token','還可用 {value} Token','{value} tokens left'],
+  latestAverage:['上一轮平均速度','上一輪平均速度','Last turn average'], lastReported:['上一轮上报速度','上一輪回報速度','Last reported rate'],
+  waitIncluded:['含等待','含等待','Includes waiting'], sessionEstimate:['本会话参考费用','本對話參考費用','Estimated chat cost'],
+  sampledLast:['上次采样','上次取樣','Last sampled'], notReported:['暂无报告','暫無回報','Not reported yet'],
+  quotaHistorical:['上次剩余','上次剩餘','Last available'], openFullFallback:['旁边放不下，可打开独立全页。','旁邊放不下，可開啟獨立全頁。','No space beside Codex. Open the workspace instead.'],
+  findChat:['查找会话','尋找對話','Find a chat'], chatSearch:['搜索项目或会话摘要','搜尋專案或對話摘要','Search projects or chat previews'],
+  searchOlder:['查找更早会话','尋找更早對話','Browse older chats'], searching:['正在查找…','正在尋找…','Looking for chats…'],
+  noChats:['没有匹配的会话','沒有相符的對話','No matching chats'], searchFailed:['暂时找不到会话。请再试一次。','暫時找不到對話。請再試一次。','Chats could not be loaded. Try again.'],
+  loadOlder:['加载更多会话','載入更多對話','Load more chats'], chooseThenPin:['选中后可固定到这个窗口。','選取後可固定至此視窗。','Select a chat, then pin it to this window.'],
+  pinnedTo:['已固定到','已固定至','Pinned to'], pinFailed:['还没找到这条会话的记录，请重试或选择另一条。','還沒找到此對話的記錄，請重試或選擇另一條。','The record could not be confirmed yet. Retry or choose another chat.'],
+  pickerBack:['返回会话','返回對話','Back to chat'], usageBack:['返回用量','返回用量','Back to usage'],
+  historyIndexing:['历史会话仍在整理，可以稍后再查。','歷史對話仍在整理，可以稍後再查。','Older chats are still being indexed. Search again in a moment.'],
+  accountHub:['打开账号与共享池','開啟帳號與共用池','Open accounts and pools'], modeChange:['会话模式切换','對話模式切換','Chat mode changed'],
   context: ['当前会话', '目前對話', 'Current chat'], speed: ['速度对比', '速度比較', 'Speed'],
   models: ['模型设置', '模型設定', 'Models'], quota: ['账号与共享池', '帳號與共用池', 'Accounts'],
   quotaTitle: ['模型额度', '模型額度', 'Model quota'], tokens: ['Token 用量', 'Token 用量', 'Token usage'],
@@ -129,32 +147,14 @@ function timeValue(value) {
 }
 
 export function panelRoute(value) {
-  const route = value === 'cache' ? 'tokens' : value === 'account' ? 'quota' : value;
+  const route = value === 'cache' || value === 'usage' ? 'tokens' : value === 'account' ? 'quota' : value === 'models' ? 'settings' : value;
   if (TAB_ROUTES.includes(route)) return { route, tab: route };
-  return { route: DETAIL_ROUTES.has(route) ? route : 'context', tab: 'context' };
-}
-
-function resetSort(window) {
-  const reset = timeValue(window?.resetsAt);
-  return finite(reset) ? reset : Infinity;
+  return { route: DETAIL_ROUTES.has(route) || route === 'settings' ? route : 'context', tab: route === 'requests' ? 'tokens' : 'context' };
 }
 
 const accountKey = row => row.accountId ?? (row.account && !['unknown', 'unassigned'].includes(row.account) ? row.account : null);
 const matchesScope = (row, source, account) => (source === 'all' || row.source === source) &&
   (account === 'all' || (account === 'unassigned' ? !accountKey(row) : accountKey(row) === account));
-
-export function quotaProjection(quota, period) {
-  const windows = Array.isArray(quota?.windows) ? quota.windows.filter(window => window && typeof window === 'object') : [];
-  const week = window => window.cycle === 'week' || window.cycle === 'weekly' || window.windowMinutes === 10080;
-  const short = window => window.cycle === 'short' || finite(window.windowMinutes) && window.windowMinutes > 0 && window.windowMinutes <= 1440;
-  const order = (a, b) => (percent(b.usedPercent) ? b.usedPercent : -1) - (percent(a.usedPercent) ? a.usedPercent : -1) || resetSort(a) - resetSort(b);
-  const shortWindow = windows.filter(short).sort(order)[0] ?? null;
-  const weekWindow = windows.filter(week).sort(order)[0] ?? null;
-  if (period === 'both') return [shortWindow, weekWindow];
-  if (period === 'short') return [shortWindow];
-  if (period === 'week') return [weekWindow];
-  return [windows.filter(window => percent(window.usedPercent)).sort(order)[0] ?? windows.sort(order)[0] ?? null];
-}
 
 export function requestSelection(rows, options = {}) {
   const { source = 'all', account = 'all', status = 'all', sort = 'time', priceRange = 'all', since } = options;
@@ -209,6 +209,56 @@ export function ledgerSummary(report, { source = 'all', account = 'all' } = {}) 
   }));
 }
 
+// Keep live form controls, list rows and the scroll container mounted when a native frame arrives.
+const nodeKey = node => node.nodeType === 1 ? node.getAttribute('data-key') ?? node.getAttribute('data-focus') : null;
+const compatibleNode = (node, next) => node.nodeType === next.nodeType && node.nodeName === next.nodeName;
+
+function patchNode(node, next) {
+  if (node.nodeType !== 1) {
+    if (node.nodeValue !== next.nodeValue) node.nodeValue = next.nodeValue;
+    return;
+  }
+  if (node.hasAttribute('data-release-settings')) return;
+  for (const attribute of [...node.attributes]) {
+    if (!next.hasAttribute(attribute.name) && !(node.localName === 'details' && attribute.name === 'open')) {
+      node.removeAttribute(attribute.name);
+    }
+  }
+  for (const attribute of next.attributes) {
+    if (node.getAttribute(attribute.name) !== attribute.value) node.setAttribute(attribute.name, attribute.value);
+  }
+  // A native selection popup belongs to this exact <select>. Defer changing its options
+  // until blur, where painting catches up with the current account/route snapshot.
+  if (node.localName === 'select' && node === node.ownerDocument.activeElement) return;
+  patchChildren(node, next);
+  if (node.localName === 'select' && node.value !== next.value) node.value = next.value;
+}
+
+function patchChildren(parent, next) {
+  const previous = [...parent.childNodes];
+  const keyed = new Map(previous.map(node => [nodeKey(node), node]).filter(([key]) => key !== null));
+  const kept = new Set();
+  let cursor = parent.firstChild;
+  for (const wanted of next.childNodes) {
+    const key = nodeKey(wanted);
+    let existing = key === null
+      ? cursor && nodeKey(cursor) === null && compatibleNode(cursor, wanted) && cursor
+      : keyed.get(key);
+    if (existing && !compatibleNode(existing, wanted)) existing = null;
+    if (existing && kept.has(existing)) existing = null;
+    if (existing) {
+      if (existing !== cursor) parent.insertBefore(existing, cursor);
+      patchNode(existing, wanted);
+    } else {
+      existing = wanted.cloneNode(true);
+      parent.insertBefore(existing, cursor);
+    }
+    kept.add(existing);
+    cursor = existing.nextSibling;
+  }
+  for (const node of previous) if (!kept.has(node)) node.remove();
+}
+
 export function createPanel(root, api) {
   let snapshot = {};
   let route = 'context';
@@ -227,7 +277,23 @@ export function createPanel(root, api) {
   let usageView;
   let costMode = 'matchedMode';
   let receivedHandoff = '';
+  let moreOpen = false;
+  let pickerOpen = false;
+  let query = '';
+  let results = null;
+  let selectedChat = null;
+  let queryTimer;
+  let querySerial = 0;
+  let searching = false;
+  let searchError = false;
+  let requestedPin = null;
+  let confirmedPin = null;
+  let pinFailureTimer;
+  let pinMessage = '';
+  let companionBlocked = false;
   const scroll = new Map();
+  const pages = new Map();
+  const template = root.ownerDocument.createElement('template');
   const pref = () => api.prefs?.() ?? {};
   const locale = () => api.locale?.() ?? pref().locale ?? 'zh-CN';
   const t = key => copy[key]?.[locale() === 'en' ? 2 : locale() === 'zh-TW' ? 1 : 0] ?? key;
@@ -243,12 +309,13 @@ export function createPanel(root, api) {
   };
   const pct = value => percent(value) ? `${number(value, 1)}%` : '—';
   const host = () => snapshot.identity ?? {};
-  const ready = () => ['bound', 'pinned'].includes(host().status);
+  const ready = () => !snapshot.rolloutsDisabled && ['bound', 'pinned'].includes(host().status);
   const usage = () => ready() ? host().usage ?? {} : {};
   const activity = () => ready() ? host().activity ?? {} : {};
   const ledger = () => snapshot.ledger ?? activity();
   const ledgerReady = () => ready() || Array.isArray(snapshot.ledger?.requests);
   const realQuota = () => ready() ? host().quota ?? {} : {};
+  const connection = () => connectionStatus(snapshot, locale());
   const title = name => escape(t(name));
   const selectOptions = (choices, selected) => choices.map(([value, label]) => `<option value="${escape(value)}"${selected === value ? ' selected' : ''}>${escape(label)}</option>`).join('');
   const choiceKeys = choices => choices.map(key => [key, t(key)]);
@@ -256,10 +323,11 @@ export function createPanel(root, api) {
   const nav = (key, name = key) => `<button type="button" class="m2-secondary" data-route="${name}" data-focus="route-${name}">${icon(key)}<span>${title(key)}</span></button>`;
   const metric = (name, value, details = '', emphasis = false) => `<div class="m2-metric${emphasis ? ' is-primary' : ''}"><dt>${title(name)}</dt><dd>${escape(value)}</dd>${details ? `<small>${escape(details)}</small>` : ''}</div>`;
   const detail = (name, value) => `<div class="m2-detail"><dt>${title(name)}</dt><dd>${escape(value ?? t('unknown'))}</dd></div>`;
+  const recoveryButton = (state, name) => state.action && state.actionLabel
+    ? `<button type="button" class="m2-link" data-action="recover-${escape(state.action)}" data-focus="${name}">${escape(state.actionLabel)}</button>` : '';
   const unknown = () => {
-    const status = host().status;
-    const key = pending === 'pin' ? 'pinning' : status === 'loading' || status === 'indexing' ? 'loading' : status === 'error' || status === 'failed' ? 'failed' : 'unknown';
-    return `<div class="m2-empty" role="status"><strong>${title(key)}</strong><p>${title('unknownContext')}</p></div>`;
+    const state = connection();
+    return `<div class="m2-empty" data-key="connection-empty"><strong role="status">${pending === 'pin' ? title('pinning') : escape(state.label)}</strong>${recoveryButton(state, 'recovery')}</div>`;
   };
   const sourceNote = value => `<div class="m2-provenance"><span>${icon('history')}${title('rollout')}</span><span>${title('sampled')} ${escape(date(value))}</span></div>`;
 
@@ -276,6 +344,11 @@ export function createPanel(root, api) {
     const key = JSON.stringify(state);
     if (receivedHandoff === key) return;
     receivedHandoff = key;
+    if (state.clickSource === 'choose-chat' && route === 'context') {
+      pickerOpen = true;
+      moreOpen = false;
+      queueMicrotask(() => root.querySelector('#m2-chat-search')?.focus());
+    }
     for (const name of Object.keys(filters)) {
       if (typeof state.filters?.[name] === 'string') filters[name] = state.filters[name];
     }
@@ -289,17 +362,12 @@ export function createPanel(root, api) {
 
   const dockButton = (key, action, disabled = false) => `<button type="button" class="m2-secondary" data-dock="${action}" data-focus="dock-${action}"${disabled ? ' disabled' : ''}>${title(key)}</button>`;
 
-  function scopeText() {
-    const alias = ['A','B'].includes(snapshot.scope?.alias) ? snapshot.scope.alias : null;
-    return `${alias ? `${t('scopeWindow')} ${alias}` : t('unknown')} · ${t('scopeUnknown')}`;
-  }
-
   function summaryStrip() {
     if (!snapshot.workbenchEnabled || !snapshot.summaryPinned) return '';
     const current = usage();
     const run = activity();
     const quota = realQuota();
-    const currentQuota = quotaProjection(quota, 'auto')[0];
+    const currentQuota = quotaWindows(quota, pref().quotaPeriod ?? 'auto').find(item => item.state === 'current');
     const counts = [
       run.inflight?.length ? t('running') : t(host().status === 'pinned' ? 'pinned' : ready() ? 'live' : 'unknown'),
       `${t('turnCount')} ${number(run.turnCount ?? run.requestCount)}`,
@@ -307,29 +375,66 @@ export function createPanel(root, api) {
       `Token ${number(current.totalTokens)}`,
       `${t('cache')} ${number(current.cachedInputTokens)}`,
       pct(finite(current.contextTokens) && current.contextWindow > 0 ? current.contextTokens * 100 / current.contextWindow : null),
-      `${t('quota')} ${pct(finite(currentQuota?.usedPercent) ? 100-currentQuota.usedPercent : null)}`,
+      `${t('quotaTab')} ${pct(currentQuota?.remaining)}`,
     ];
     return `<div class="m2-pinned-summary" aria-label="${title('pinSummary')}"><div>${counts.map(value => `<span>${escape(value)}</span>`).join('')}</div>${action('unpinSummary', 'summary-off')}</div>`;
   }
 
   function header() {
     const active = panelRoute(route).tab;
-    const tabs = TAB_ROUTES.map(key => `<button id="m2-tab-${key}" type="button" role="tab" aria-controls="m2-pane" aria-selected="${active === key}" tabindex="${active === key ? '0' : '-1'}" data-route="${key}" data-focus="tab-${key}">${icon(key === 'models' ? 'settings' : key)}<span>${title(key)}</span></button>`).join('');
+    const tabs = TAB_ROUTES.map(key => `<button id="m2-tab-${key}" type="button" role="tab" aria-controls="m2-pane" aria-selected="${active === key}" tabindex="${active === key ? '0' : '-1'}" data-route="${key}" data-focus="tab-${key}">${icon(key)}<span>${title(TAB_LABELS[key])}</span></button>`).join('');
     const version = snapshot.viewerVersion;
     return `<header class="m2-panel-header"><div class="m2-panel-tools"><h1 id="panel-title" tabindex="-1">Context Viewer</h1>${version ? `<button type="button" class="m4-version" data-action="about" data-focus="about" aria-label="${r('version')} ${escape(version)}">${escape(version)}</button>` : ''}</div><div class="m2-panel-tools">
       <label class="m2-icon-button m2-language" title="${title('language')}"><span aria-hidden="true">${locale() === 'en' ? 'EN' : locale() === 'zh-TW' ? '繁' : '简'}</span><select data-pref="locale" data-focus="language" aria-label="${title('language')}">${selectOptions([['zh-CN','简体中文'],['zh-TW','繁體中文'],['en','English']], locale())}</select></label>
-      ${snapshot.workbenchEnabled ? action('workspaceQuick', 'dock-workspace', '', 'workspace') : ''}${action('theme', 'cycle-theme', `data-theme-state="${escape(pref().theme ?? 'system')}"`)}${action('settings', 'settings')}${action('close', 'close-panel')}
+      ${action('theme', 'cycle-theme', `data-theme-state="${escape(pref().theme ?? 'system')}"`)}${action('settings', 'settings')}${action('close', 'close-panel')}
       </div></header><div class="m2-tabs" role="tablist" aria-label="Context Viewer">${tabs}</div>`;
   }
 
+  const chatItems = items => Array.isArray(items) ? items.filter(item => typeof item?.id === 'string' && GUID.test(item.id)) : [];
+  const chatLabel = (item, id) => item?.label || id?.slice(0,8) || t('notReported');
+  function relative(value) {
+    const when = timeValue(value);
+    if (!finite(when)) return '';
+    const minutes = Math.round((when - Date.now()) / 60_000);
+    const formatter = new Intl.RelativeTimeFormat(locale(), { numeric:'auto' });
+    if (Math.abs(minutes) < 60) return formatter.format(minutes,'minute');
+    if (Math.abs(minutes) < 24 * 60) return formatter.format(Math.round(minutes / 60),'hour');
+    return formatter.format(Math.round(minutes / (24 * 60)),'day');
+  }
+
   function pinBlock() {
-    const current = Array.isArray(snapshot.recent) ? snapshot.recent.filter(item => typeof item?.id === 'string' && GUID.test(item.id)) : [];
-    const recent = current.map(item => [item.id, [item.label || t('unknown'), item.preview, item.sampledAt && date(item.sampledAt)].filter(Boolean).join(' · ')]);
-    return `<section class="m2-pin"><div class="m2-section-heading"><h3>${title('recent')}</h3>${host().status === 'pinned' ? `<button class="m2-link" type="button" data-action="unpin" data-focus="unpin">${title('unpin')}</button>` : ''}</div>
-      <select data-control="recent" data-focus="recent" aria-label="${title('recent')}" ${current.length && !pending ? '' : 'disabled'}>${selectOptions([['', t(current.length ? 'choose' : 'recentEmpty')], ...recent], '')}</select>
-      <div class="m2-pin-actions"><button class="m2-secondary" type="button" data-action="paste-pin" data-focus="paste-pin" ${pending ? 'disabled' : ''}>${icon('pin')}${title('pastePin')}</button><button class="m2-link" type="button" data-action="show-link" data-focus="show-link">${title('pinLink')}</button></div>
+    if (!pickerOpen) return '';
+    const term = query.trim().toLocaleLowerCase();
+    const items = results?.items ?? chatItems(snapshot.recent).filter(item => !term || [item.label,item.preview].some(value => value?.toLocaleLowerCase().includes(term)));
+    const rows = items.map(item => `<li data-key="chat-${escape(item.id)}"><button type="button" class="m2-chat-choice" data-chat="${escape(item.id)}" data-focus="chat-${escape(item.id)}" aria-pressed="${selectedChat?.id === item.id}">
+      <span><strong>${escape(chatLabel(item,item.id))}</strong><time title="${escape(date(item.sampledAt))}">${escape(relative(item.sampledAt))}</time></span>${item.preview ? `<span class="m2-chat-preview">${escape(item.preview)}</span>` : ''}</button></li>`).join('');
+    return `<section class="m2-pin" data-key="chat-picker"><div class="m2-section-heading"><h3>${title('findChat')}</h3><button class="m2-link" type="button" data-action="picker-close" data-focus="picker-close">${title('pickerBack')}</button></div>
+      <label class="m2-sr-only" for="m2-chat-search">${title('chatSearch')}</label><input id="m2-chat-search" data-focus="history-search" type="search" maxlength="120" autocomplete="off" placeholder="${title('chatSearch')}" value="${escape(query)}">
+      <p class="m2-caption" role="status">${title(searching ? 'searching' : searchError ? 'searchFailed' : !items.length && results?.indexing ? 'historyIndexing' : items.length ? 'chooseThenPin' : 'noChats')}</p>
+      ${rows ? `<ul class="m2-chat-results" data-key="chat-results" aria-label="${title('recent')}">${rows}</ul>` : ''}
+      <div class="m2-pin-actions"><button class="m2-primary" type="button" data-action="confirm-chat" data-focus="confirm-chat" ${selectedChat && !pending ? '' : 'disabled'}>${title('pin')}${selectedChat ? ` · ${escape(chatLabel(selectedChat,selectedChat.id))}` : ''}</button>
+        ${!results || results.hasMore || results.indexing || searchError ? `<button class="m2-link" type="button" data-action="search-older" data-focus="search-older" ${searching ? 'disabled' : ''}>${title(results?.hasMore ? 'loadOlder' : 'searchOlder')}</button>` : ''}</div>
+      <div class="m2-pin-actions"><button class="m2-link" type="button" data-action="paste-pin" data-focus="paste-pin" ${pending ? 'disabled' : ''}>${title('pastePin')}</button><button class="m2-link" type="button" data-action="show-link" data-focus="show-link">${title('pinLink')}</button></div>
       ${link !== null ? `<form class="m2-deep-link" data-form="pin"><label class="m2-sr-only" for="m2-deep-link">${title('pinLink')}</label><input id="m2-deep-link" data-focus="link" type="text" spellcheck="false" autocomplete="off" placeholder="codex://threads/…" value="${escape(link)}"><button class="m2-secondary" type="submit" data-focus="pin-submit" ${pending ? 'disabled' : ''}>${title('pin')}</button></form>` : ''}
       </section>`;
+  }
+
+  const selectedPeriod = () => pref().quotaPeriod ?? 'auto';
+  function periodButtons(periods, position) {
+    const pressed = selectedPeriod();
+    return `<div class="m2-periods" data-key="period-${position}" role="group" aria-label="${title('period')}">${periods.map(period =>
+      `<button type="button" data-period="${period}" data-focus="period-${position}-${period}" aria-pressed="${pressed === period}">${title(period)}</button>`).join('')}</div>`;
+  }
+
+  function more() {
+    return `<div class="m2-more-wrap" data-key="chat-more"><button type="button" class="m2-secondary" data-action="toggle-more" data-focus="toggle-more" aria-expanded="${moreOpen}" aria-controls="m2-chat-more">${title('moreActions')}${icon('more')}</button>
+      ${moreOpen ? `<div class="m2-more-list" id="m2-chat-more" role="group" aria-label="${title('moreActions')}">
+        <button type="button" data-action="picker-open" data-focus="picker-open">${title('findChat')}</button>
+        ${nav('requests')}${nav('history')}
+        ${snapshot.workbenchEnabled ? `${dockButton('companion','companion')}${dockButton('turnOverview','workspace-turns')}${dockButton(snapshot.summaryPinned ? 'unpinSummary' : 'pinSummary','toggle-summary')}${dockButton('copyThread','copy-link',!snapshot.scope?.bound)}${dockButton('returnHost','return-host')}` : ''}
+        <button type="button" data-action="connection" data-focus="connection">${r('status')}</button>
+        <button type="button" data-action="refresh" data-focus="refresh">${title('refresh')}</button>
+      </div>` : ''}</div>`;
   }
 
   function context() {
@@ -338,11 +443,27 @@ export function createPanel(root, api) {
     const limit = recent.contextWindow;
     const fraction = finite(used) && finite(limit) && limit > 0 ? Math.max(0, Math.min(100, used * 100 / limit)) : null;
     const remainder = finite(used) && finite(limit) && limit > 0 ? Math.max(0, limit - used) : null;
-    const liveState = host().status === 'pinned' ? 'pinned' : ready() ? 'live' : 'unknown';
-    return `<section class="m2-section m2-session"><div class="m2-section-heading"><h2>${title('context')}</h2><span class="m2-state ${liveState}">${title(liveState)}</span>${action('refresh', 'refresh')}</div>
-      ${ready() ? `<div class="m2-context-meter"><div><span class="m2-caption">${title('contextUse')}</span><strong>${pct(fraction)}</strong><span class="m2-context-reading">${number(used)} / ${number(limit)} Token</span></div><svg class="m2-context-ring" viewBox="0 0 64 64" aria-hidden="true"><circle cx="32" cy="32" r="25" fill="none" stroke="currentColor" stroke-width="4"/><circle class="m2-context-arc" cx="32" cy="32" r="25" pathLength="100" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" stroke-dasharray="${finite(fraction) ? fraction : 0} 100" transform="rotate(-90 32 32)"/>${finite(fraction) ? '' : '<path class="m2-context-question" d="M28 27a4 4 0 1 1 5 4c-1 .5-1 2-1 3m0 4h.01" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round"/>'}</svg></div>
-      <dl class="m2-metric-row">${metric('left', number(remainder))}${metric('threadTotal', number(recent.totalTokens))}${metric('activeModel', activity().model || t('unknown'))}</dl>${sourceNote(recent.sampledAt)}` : unknown()}
-      <div class="m2-actions">${nav('tokens')}${nav('requests')}${nav('history')}</div>${snapshot.workbenchEnabled ? `<p class="m2-caption">${escape(scopeText())}</p><div class="m2-actions">${dockButton('workspace','workspace')}${dockButton('companion','companion')}</div><div class="m2-actions">${dockButton('turnOverview','workspace-turns')}${dockButton(snapshot.summaryPinned ? 'unpinSummary' : 'pinSummary','toggle-summary')}</div><div class="m2-actions">${dockButton('copyThread','copy-link',!snapshot.scope?.bound)}${dockButton('returnHost','return-host')}<button type="button" class="m2-secondary" data-action="connection" data-focus="connection">${r('status')}</button></div>` : ''}</section>${pinBlock()}`;
+    const state = connection();
+    const pinned = state.key === 'pinned';
+    const pinTarget = host().pinTarget;
+    const target = pinTarget?.label || pinTarget?.id !== confirmedPin?.id ? pinTarget : confirmedPin;
+    const windows = quotaWindows(realQuota(), selectedPeriod() === 'both' ? 'auto' : selectedPeriod());
+    const quota = windows.find(item => item.state === 'current') ?? windows.find(item => item.state === 'stale');
+    const speed = activity().speed;
+    const reported = speed?.basis === 'reported-rate';
+    const quotaLine = quota?.state === 'stale' ? t('stale') : quota?.state === 'current' ? pct(quota.remaining) : '—';
+    const quotaNote = quota?.state === 'stale' ? `${t('sampledLast')} ${date(quota.sampledAt)}` : quota ? t(quota.cycle) : t('notReported');
+    return `<section class="m2-section m2-session" data-key="chat-session"><div class="m2-section-heading"><h2>${title('context')}</h2></div>
+      <div class="m2-chat-state" data-key="chat-state"><span class="m2-state ${pinned ? 'pinned' : ready() ? 'live' : state.key}" role="status">${escape(pinned && target ? `${t('pinnedTo')} ${chatLabel(target,target.id)}` : ready() ? t('live') : pending === 'pin' ? t('pinning') : state.label)}</span>
+      ${pinned ? `<button class="m2-link" type="button" data-action="unpin" data-focus="unpin">${title('unpin')}</button>` : recoveryButton(state, 'recovery')}</div>
+      <dl class="m2-overview" data-key="chat-readings">
+        <div><dt>${title('contextUse')}</dt><dd>${escape(pct(fraction))}</dd><small>${finite(remainder) ? escape(t('contextLeft').replace('{value}',number(remainder))) : title('notReported')}</small>${ready() && finite(fraction) ? `<span class="m2-context-reading">${number(used)} / ${number(limit)} Token</span>` : ''}</div>
+        <div><dt>${title('quotaRemaining')}</dt><dd class="${quota?.state === 'stale' ? 'is-stale' : ''}">${escape(quotaLine)}</dd><small>${escape(quotaNote)}</small>${periodButtons(['short','week'],'chat')}</div>
+        <div><dt>${title(reported ? 'lastReported' : 'latestAverage')}</dt><dd>${finite(speed?.tokensPerSecond) ? `${number(speed.tokensPerSecond,1)} <span>tok/s</span>` : '—'}</dd><small>${finite(speed?.tokensPerSecond) && !reported ? title('waitIncluded') : ''}</small></div>
+        <div><dt>${title('sessionEstimate')}</dt><dd>${escape(cost(recent.estimatedUsd ?? activity().totals?.estimatedUsd))}</dd></div>
+      </dl>
+      <div class="m2-overview-actions" data-key="chat-actions">${snapshot.workbenchEnabled ? `<button class="m2-primary" type="button" data-dock="workspace" data-focus="workspace">${title('workspaceHome')}</button>` : ''}${more()}</div>
+      </section>${pinBlock()}`;
   }
 
   function timeLeft(value) {
@@ -354,43 +475,33 @@ export function createPanel(root, api) {
     return days > 0 ? `${days} ${t('days')} ${hours} ${t('hour')}` : hours > 0 ? `${hours} ${t('hour')} ${mins % 60} ${t('minute')}` : `${mins} ${t('minute')}`;
   }
 
-  function quotaWindow(window, label, quota) {
-    if (!window) return `<div class="m2-quota-window"><div class="m2-section-heading"><h3>${escape(label)}</h3><span class="m2-state unknown">${title('unknown')}</span></div><p class="m2-caption">${title('quotaMissing')}</p></div>`;
-    const depleted = window.usedPercent === 100;
-    const end = timeValue(window.resetsAt);
-    const expired = finite(end) && end <= Date.now();
-    const available = percent(window.usedPercent) ? 100 - window.usedPercent : null;
-    const status = expired ? 'stale' : depleted ? 'exhausted' : available === null ? 'unknown' : 'quotaOk';
-    const minutes = window.windowMinutes;
-    const duration = finite(minutes) && minutes > 0 ? minutes % 1440 === 0 ? `${minutes / 1440} ${t('days')}` : minutes % 60 === 0 ? `${minutes / 60} ${t('hour')}` : `${minutes} ${t('minute')}` : null;
-    const pace = finite(window.paceDeltaPercent) && !expired && !depleted ? window.paceDeltaPercent : null;
+  function quotaWindow(window) {
+    const label = t(window.cycle);
+    if (window.state === 'missing') return `<div class="m2-quota-window" data-key="quota-${window.cycle}"><div class="m2-section-heading"><h3>${escape(label)}</h3><span class="m2-state unknown">${title('notReported')}</span></div><p class="m2-caption">${title('quotaMissing')}</p></div>`;
+    const current = window.state === 'current';
+    const status = !current ? 'stale' : window.remaining === 0 ? 'exhausted' : 'quotaOk';
+    const pace = current && finite(window.paceDeltaPercent) ? window.paceDeltaPercent : null;
     const paceLabel = pace > 8 ? 'ahead' : pace < -8 ? 'behind' : 'steady';
-    const estimate = !expired && !depleted && (finite(timeValue(window.estimatedExhaustionAt)) || finite(window.projectedRemainingTokens));
-    const hoverText = [activity().model, window.pool, t('reset') + ' ' + date(window.resetsAt), t('sampled') + ' ' + date(window.sampledAt ?? quota.sampledAt)].filter(Boolean).join(' · ');
-    const sampledAt = window.sampledAt ?? quota.sampledAt;
-    return `<div class="m2-quota-window" title="${escape(hoverText)}"><div class="m2-section-heading"><h3>${escape(label)}${duration ? ` <span class="m2-duration">${escape(duration)}</span>` : ''}</h3><span class="m2-state ${status}">${title(status)}</span></div>
-      <div class="m2-quota-reading"><strong>${pct(available)}</strong><span>${title('left')}</span></div>
-      ${available === null ? '' : `<progress max="100" value="${available}" aria-label="${title('left')}"></progress>`}
-      <dl class="m2-detail-list">${detail('reset', !expired && finite(end) ? `${date(window.resetsAt)} · ${timeLeft(end)}` : date(window.resetsAt))}${pace === null ? '' : detail('pace', `${t(paceLabel)} · ${number(pace, 1)} ${t('points')}`)}${estimate && finite(timeValue(window.estimatedExhaustionAt)) ? detail('exhaustion', `${date(window.estimatedExhaustionAt)} · ${timeLeft(window.estimatedExhaustionAt)}`) : ''}${estimate && finite(window.projectedRemainingTokens) ? detail('tokenEstimate', number(window.projectedRemainingTokens)) : ''}</dl>
-      <div class="m2-provenance"><span>${escape(window.pool ?? t('unknown'))}</span>${sampledAt && sampledAt !== quota.sampledAt ? `<span>${title('sampled')} ${escape(date(sampledAt))}</span>` : ''}</div></div>`;
+    return `<div class="m2-quota-window" data-key="quota-${window.cycle}"><div class="m2-section-heading"><h3>${escape(label)}</h3><span class="m2-state ${status}">${title(status)}</span></div>
+      ${current ? `<div class="m2-quota-reading"><strong>${pct(window.remaining)}</strong><span>${title('left')}</span></div><progress max="100" value="${window.remaining}" aria-label="${title('left')}"></progress>` : `<p class="m2-caption">${title('quotaHistorical')} ${pct(window.remaining)}</p>`}
+      <dl class="m2-detail-list">${finite(window.resetsAt) ? detail('reset', current ? `${date(window.resetsAt)} · ${timeLeft(window.resetsAt)}` : date(window.resetsAt)) : ''}
+        ${pace === null ? '' : detail('pace', `${t(paceLabel)} · ${number(pace, 1)} ${t('points')}`)}
+        ${current && finite(timeValue(window.estimatedExhaustionAt)) ? detail('exhaustion', date(window.estimatedExhaustionAt)) : ''}
+        ${current && finite(window.projectedRemainingTokens) ? detail('tokenEstimate', number(window.projectedRemainingTokens)) : ''}</dl>
+      <div class="m2-provenance"><span>${escape(window.pool ?? '')}</span><span>${title(current ? 'sampled' : 'sampledLast')} ${escape(date(window.sampledAt))}</span></div></div>`;
   }
 
   function quotaPage() {
     const quota = realQuota();
-    const period = pref().quotaPeriod ?? 'auto';
-    const windows = quotaProjection(quota, period);
-    const status = { loading:'loading', indexing:'loading', unavailable:'unknown', error:'failed', failed:'failed', denied:'quotaDenied', forbidden:'quotaDenied', stale:'stale', pendingRestart:'quotaRestart', 'needs-restart':'quotaRestart' }[quota.sourceStatus];
-    const values = windows.map((window, index) => quotaWindow(window, t(period === 'both' ? index === 0 ? 'short' : 'week' : period === 'auto' && window ? window.windowMinutes === 10080 || window.cycle === 'week' || window.cycle === 'weekly' ? 'week' : window.cycle === 'short' || finite(window.windowMinutes) && window.windowMinutes <= 1440 ? 'short' : 'period' : period), quota));
-    const estimates = windows.some(window => window && timeValue(window.resetsAt) > Date.now() && window.usedPercent < 100 &&
-      (finite(timeValue(window.estimatedExhaustionAt)) || finite(window.projectedRemainingTokens)));
-    const scope = [activity().model, quota.accountScope, quota.planType].filter(value => typeof value === 'string' && value);
-    const pools = [...new Set((Array.isArray(quota.windows) ? quota.windows : []).map(window => window?.pool).filter(pool => typeof pool === 'string' && pool))];
-    return `<section class="m2-section"><div class="m2-section-heading"><h2>${title('quotaTitle')}</h2>${action('refresh', 'refresh')}</div>${sourceNote(quota.sampledAt)}
-      <label class="m2-sr-only" for="m2-period">${title('period')}</label><select id="m2-period" data-pref="quotaPeriod" data-focus="period" class="m2-wide-control" title="${title('autoHelp')}">${selectOptions(choiceKeys(['auto','short','week','both']), period)}</select>
-      ${status ? `<p class="m2-feedback" role="status">${title(status)}</p>` : ''}${snapshot.releaseReminder?.active ? `<p class="m2-caption m4-reminder" role="status">${r('reminderDue')} ${pct(snapshot.releaseReminder.remaining)}</p>` : ''}${!ready() ? unknown() : ''}${values.join('')}
-      <p class="m2-caption">${title('account')} · ${escape(scope.length ? scope.join(' · ') : t('unknown'))}</p>
+    const windows = quotaWindows(quota, selectedPeriod());
+    const pools = [...new Set((Array.isArray(quota.windows) ? quota.windows : []).map(window => window?.pool).filter(Boolean))];
+    return `<section class="m2-section" data-key="quota-page"><div class="m2-section-heading"><h2>${title('quotaTitle')}</h2>${action('refresh', 'refresh')}</div>
+      ${periodButtons(['auto','short','week','both'],'quota')}
+      ${snapshot.releaseReminder?.active ? `<p class="m2-caption m4-reminder" role="status">${r('reminderDue')} ${pct(snapshot.releaseReminder.remaining)}</p>` : ''}
+      ${ready() ? windows.map(quotaWindow).join('') : unknown()}
+      ${snapshot.workbenchEnabled ? dockButton('accountHub','workspace-quota') : ''}
       ${pools.length ? `<details class="m2-caption" data-shared-pools><summary data-focus="shared-pools">${title('sharedPools')}</summary><ul>${pools.map(pool => `<li>${escape(pool)}</li>`).join('')}</ul></details>` : ''}
-      ${estimates ? '' : `<p class="m2-caption">${title('noEstimate')}</p>`}<p class="m2-caption">${title('quotaHelp')} ${title('nextRefresh')}</p></section>`;
+      <p class="m2-caption">${title('quotaHelp')}</p></section>`;
   }
 
   const requestRows = (report = ledger()) => Array.isArray(report.requests) ? report.requests.filter(row => row && typeof row === 'object') : [];
@@ -496,13 +607,8 @@ export function createPanel(root, api) {
 
   function historyPage() {
     const changes = Array.isArray(activity().changes) ? activity().changes.filter(change => change && typeof change === 'object') : [];
-    const kindLabel = kind => ({ compaction:'compaction', compacted:'compaction', trim:'context_trim', context_trim:'context_trim', injection:'injection', model_change:'model_change', model:'model_change', context_drop:'context_drop' }[kind] ?? 'unknown');
+    const kindLabel = kind => ({ compaction:'compaction', compacted:'compaction', trim:'context_trim', context_trim:'context_trim', injection:'injection', model_change:'model_change', model:'model_change', 'model-changed':'model_change', 'mode-changed':'modeChange', 'context-decrease':'context_drop', context_drop:'context_drop' }[kind] ?? 'unknown');
     return `<section class="m2-section"><div class="m2-section-heading"><h2>${title('history')}</h2>${action('refresh','refresh')}</div>${!ready() ? unknown() : changes.length ? `<ul class="m2-records">${changes.slice(0,page).map(change => `<li><div class="m2-record-title"><strong>${title(kindLabel(change.kind))}</strong><span>${escape(date(change.at))}</span></div></li>`).join('')}</ul>${changes.length > page ? `<button type="button" class="m2-secondary" data-action="next-page" data-focus="next-page">${title('moreRows')}</button>` : ''}` : `<p class="m2-caption">${title('noChanges')}</p>`}${ready() ? sourceNote(usage().sampledAt) : ''}</section>`;
-  }
-
-  function modelsPage() {
-    const data = activity();
-    return `<section class="m2-section"><h2>${title('models')}</h2><p class="m2-caption">${title('hostModelHelp')}</p><dl class="m2-detail-list">${detail('hostModel', data.model)}${detail('cwd', data.cwd)}</dl><div class="m2-actions"><button type="button" class="m2-secondary" data-action="model-budget" data-focus="model-budget">${r('modelWindow')}</button>${nav('cli')}${nav('quota')}</div></section>`;
   }
 
   const releaseSettings = createReleaseSettings({
@@ -525,7 +631,7 @@ export function createPanel(root, api) {
       ${cliConfirm ? `<div class="m2-cli-confirm"><code>${escape(`codex${cliModel ? ` --model ${cliModel}` : ''}`)}</code><div class="m2-actions"><button type="button" class="m2-primary" data-action="launch-cli" data-focus="launch-cli" ${pending ? 'disabled' : ''}>${title('confirm')}</button><button type="button" class="m2-secondary" data-action="cancel-cli" data-focus="cancel-cli">${title('cancel')}</button></div></div>` : `<div class="m2-actions"><button type="button" class="m2-primary" data-action="confirm-cli" data-focus="confirm-cli" ${cliInfo?.available && cwd && !pending ? '' : 'disabled'}>${icon('cli')}${title('launch')}</button><button type="button" class="m2-secondary" data-action="model-budget" data-focus="model-budget">${r('modelWindow')}</button></div>`}</section>`;
   }
 
-  const screens = { context, quota: quotaPage, tokens: usagePage, requests: requestPage, speed: speedPage, history: historyPage, models: modelsPage, settings: settingsPage, cli: cliPage };
+  const screens = { context, quota: quotaPage, tokens: usagePage, requests: requestPage, speed: speedPage, history: historyPage, settings: settingsPage, cli: cliPage };
   root.classList.add('m2-panel');
   root.setAttribute('aria-label', 'Codex Context Viewer');
 
@@ -533,32 +639,45 @@ export function createPanel(root, api) {
     const settingsOptions = {locale:locale(),preferences:pref(),snapshot,
       onDock:snapshot.workbenchEnabled ? dockPanel : null,
       docks:[['workspace','workspace'],['companion','companion'],['browser','open-browser']]};
-    const state = [route, locale(), pref(), snapshot.identity, snapshot.recent, snapshot.workbenchEnabled, snapshot.summaryPinned, snapshot.scope, snapshot.viewerVersion, snapshot.releaseReminder, route === 'tokens' || route === 'requests' ? snapshot.ledger : null, page, filters, usageView, costMode, cliInfo, cliConfirm, pending, feedback, error, route === 'quota' ? Math.floor(Date.now() / 60000) : null];
-    const signature = JSON.stringify(state);
+    const identity = host();
+    const viewData = route === 'context'
+      ? [identity.usage, identity.quota, identity.activity?.speed, identity.activity?.totals?.estimatedUsd, pickerOpen ? snapshot.recent : null]
+      : route === 'quota' ? [identity.quota]
+      : route === 'tokens' || route === 'requests' ? [snapshot.ledger, identity.usage, identity.activity?.pricing, snapshot.ledger ? null : identity.activity]
+      : route === 'speed' ? [identity.activity?.speed, identity.activity?.speedSamples, identity.activity?.requests, identity.activity?.model]
+      : route === 'history' ? [identity.activity?.changes, identity.usage?.sampledAt]
+      : route === 'cli' ? [identity.activity?.cwd]
+      : [];
+    const minute = Math.floor(Date.now() / 60_000);
+    const expiry = route === 'context' || route === 'quota'
+      ? quotaWindows(realQuota(), selectedPeriod()).map(window => window.state).join(',')
+      : '';
+    const signature = JSON.stringify([route, locale(), pref(), identity.status, identity.reason, identity.pinTarget, connection().key, viewData,
+      snapshot.workbenchEnabled, snapshot.summaryPinned, snapshot.summaryPinned ? [identity.usage, identity.activity?.inflight?.length, identity.activity?.requestCount] : null,
+      snapshot.scope?.bound, snapshot.viewerVersion, snapshot.releaseReminder, snapshot.companionNeedsSpace, page, filters, usageView, costMode, cliInfo,
+      cliConfirm, pending, feedback, error, moreOpen, pickerOpen, query, results, selectedChat?.id, searching, searchError, pinMessage,
+      companionBlocked, expiry, route === 'quota' || pickerOpen ? minute : null]);
     if (!force && lastSignature === signature) { if(route==='settings') releaseSettings.update(settingsOptions); return; }
     lastSignature = signature;
     const previous = root.querySelector('.m2-panel-scroll');
-    if (previous) scroll.set(previous.dataset.route, previous.scrollTop);
-    const poolsOpen = root.querySelector('[data-shared-pools]')?.open;
-    const activeElement = root.contains(document.activeElement) ? document.activeElement : null;
-    const activeFocus = activeElement?.dataset.focus;
-    const selection = activeElement?.matches('input, textarea') ? [activeElement.selectionStart, activeElement.selectionEnd] : null;
-    const detail = DETAIL_ROUTES.has(route) && route !== 'settings';
-    root.innerHTML = `${header()}${summaryStrip()}<div class="m2-panel-scroll" data-route="${route}"><div id="m2-pane" role="tabpanel" aria-labelledby="m2-tab-${panelRoute(route).tab}">${detail ? `<button class="m2-back" data-route="context" data-focus="back" type="button"><span aria-hidden="true">${icon('chevron')}</span>${title('back')}</button>` : ''}${screens[route]()}</div></div>
-      ${feedback || pending ? `<div class="m2-feedback ${error ? 'is-error' : ''}" role="status">${title(feedback || (pending === 'pin' ? 'pinning' : 'refreshing'))}<button type="button" data-action="dismiss-feedback" aria-label="${title('close')}">${icon('close')}</button></div>` : ''}`;
+    const changedRoute = previous?.dataset.route !== route;
+    if (previous && changedRoute) scroll.set(previous.dataset.route, previous.scrollTop);
+    const backRoute = route === 'requests' ? 'tokens' : 'context';
+    const backLabel = route === 'requests' ? 'usageBack' : 'back';
+    template.innerHTML = `${header()}${summaryStrip()}<div class="m2-panel-scroll" data-key="panel-scroll" data-route="${route}"><div id="m2-pane" role="tabpanel" aria-labelledby="m2-tab-${panelRoute(route).tab}"><div data-key="view-${route}">
+      ${DETAIL_ROUTES.has(route) || route === 'settings' ? `<button class="m2-back" data-route="${backRoute}" data-focus="back" type="button"><span aria-hidden="true">${icon('chevron')}</span>${title(backLabel)}</button>` : ''}
+      ${screens[route]()}</div></div></div>
+      ${companionBlocked || snapshot.companionNeedsSpace ? `<div class="m2-feedback" data-key="companion-feedback" role="status"><span>${title('openFullFallback')}</span>${dockButton('workspaceHome','workspace')}</div>` : ''}
+      ${feedback || pending === 'refresh' ? `<div class="m2-feedback ${error ? 'is-error' : ''}" data-key="feedback" role="status">${title(feedback || 'refreshing')}<button type="button" data-action="dismiss-feedback" data-focus="dismiss-feedback" aria-label="${title('close')}">${icon('close')}</button></div>` : ''}
+      ${pinMessage ? `<p class="m2-caption m2-pin-result" data-key="pin-result" role="status">${escape(pinMessage)}</p>` : ''}`;
+    patchChildren(root, template.content);
     const body = root.querySelector('.m2-panel-scroll');
     if (route === 'settings') {
-      root.querySelector('[data-release-settings]').append(releaseSettings.node);
+      const mount = root.querySelector('[data-release-settings]');
+      if (releaseSettings.node.parentNode !== mount) mount.append(releaseSettings.node);
       releaseSettings.update(settingsOptions);
     }
-    if (body) body.scrollTop = scroll.get(route) ?? 0;
-    const pools = root.querySelector('[data-shared-pools]');
-    if (pools && poolsOpen) pools.open = true;
-    if (activeFocus) {
-      const next = [...root.querySelectorAll('[data-focus]')].find(item => item.dataset.focus === activeFocus);
-      next?.focus({ preventScroll: true });
-      if (selection && selection[0] !== null && next?.setSelectionRange) next.setSelectionRange(...selection);
-    }
+    if (body && changedRoute) body.scrollTop = scroll.get(route) ?? 0;
   }
 
   function speak(key, problem = false) {
@@ -602,13 +721,17 @@ export function createPanel(root, api) {
     const next = panelRoute(destination).route;
     if (next !== route) {
       feedback = '';
-      page = TABLE_PAGE;
+      pinMessage = '';
+      moreOpen = false;
+      pages.set(route,page);
+      page = pages.get(next) ?? TABLE_PAGE;
       cliConfirm = false;
     }
     route = next;
     if (destination === 'cache') usageView = 'statistics';
     if (route === 'cli') void fetchCli();
     paint(true);
+    if (destination === 'models') releaseSettings.pick('context');
   }
 
   function validLink(value) {
@@ -622,7 +745,87 @@ export function createPanel(root, api) {
       speak('badLink', true);
       return;
     }
-    return perform('pin','gate_pin',{ link: code },'pinAck','badLink',() => { link = null; });
+    const id = code.slice('codex://threads/'.length).toLowerCase();
+    return beginPin('gate_pin', {link:code}, chatItems(snapshot.recent).find(item => item.id === id) ?? {id});
+  }
+
+  function finishPin() {
+    if (!requestedPin?.accepted) return;
+    const target = host().pinTarget;
+    const id = host().threadId ?? target?.id;
+    if (host().status !== 'pinned' || id !== requestedPin.item.id ||
+        (snapshot.identity?.bindingGeneration ?? 0) < requestedPin.generation) return;
+    clearTimeout(pinFailureTimer);
+    confirmedPin = {...requestedPin.item, label:target?.label || requestedPin.item.label};
+    pinMessage = '';
+    requestedPin = null;
+    pending = '';
+    link = null;
+    pickerOpen = false;
+    // The button accepting the selection is intentionally removed on success.
+    queueMicrotask(() => root.querySelector('[data-action="unpin"]')?.focus({preventScroll:true}));
+  }
+
+  async function beginPin(command, args, item) {
+    if (pending) return;
+    const pin = {item, accepted:false, generation:host().bindingGeneration ?? 0};
+    requestedPin = pin;
+    pending = 'pin';
+    pinMessage = '';
+    feedback = '';
+    paint(true);
+    try {
+      if (await api.invoke(command,args) === false) throw new Error('pin-failed');
+      if (requestedPin !== pin) return;
+      pin.accepted = true;
+      finishPin();
+      if (requestedPin === pin) pinFailureTimer = setTimeout(() => {
+        if (requestedPin !== pin) return;
+        requestedPin = null;
+        pending = '';
+        pinMessage = t('pinFailed');
+        paint(true);
+      },12_000);
+    } catch {
+      if (requestedPin === pin) {
+        requestedPin = null;
+        pending = '';
+        speak('pinFailed',true);
+      }
+    }
+    paint(true);
+  }
+
+  function openPicker() {
+    if (route !== 'context') navigate('context');
+    pickerOpen = true;
+    moreOpen = false;
+    paint(true);
+    root.querySelector('#m2-chat-search')?.focus();
+  }
+
+  async function searchChats(append = false) {
+    clearTimeout(queryTimer);
+    const serial = ++querySerial;
+    const offset = append ? results?.nextOffset ?? 0 : 0;
+    searching = true;
+    searchError = false;
+    paint(true);
+    try {
+      const result = await api.invoke('gate_search_sessions',{query:query.trim(),offset});
+      if (serial !== querySerial) return;
+      const items = new Map((append ? results.items : []).map(item => [item.id,item]));
+      for (const item of chatItems(result?.items)) items.set(item.id,item);
+      const nextOffset = Number.isSafeInteger(result?.nextOffset) ? result.nextOffset : 0;
+      results = {items:[...items.values()],hasMore:result?.hasMore === true && nextOffset > offset,nextOffset,indexing:result?.indexing === true};
+    } catch {
+      if (serial === querySerial) searchError = true;
+    } finally {
+      if (serial === querySerial) {
+        searching = false;
+        paint(true);
+      }
+    }
   }
 
   async function changePrefs(patch, success) {
@@ -634,6 +837,17 @@ export function createPanel(root, api) {
 
   root.addEventListener('input', event => {
     if (event.target.id === 'm2-deep-link') link = event.target.value;
+    if (event.target.id === 'm2-chat-search') {
+      query = event.target.value;
+      querySerial++;
+      results = null;
+      selectedChat = null;
+      searchError = false;
+      searching = Boolean(query.trim());
+      clearTimeout(queryTimer);
+      if (searching) queryTimer = setTimeout(searchChats,220);
+      paint(true);
+    }
   });
   root.addEventListener('submit', event => {
     if (event.target.dataset.form === 'pin') {
@@ -650,8 +864,6 @@ export function createPanel(root, api) {
       filters[filter] = value;
       page = TABLE_PAGE;
       paint(true);
-    } else if (control === 'recent' && GUID.test(value)) {
-      void perform('pin','gate_pin_recent',{ id: value },'pinAck','badLink');
     } else if (control === 'usage-view') {
       usageView = value;
       page = TABLE_PAGE;
@@ -661,21 +873,50 @@ export function createPanel(root, api) {
       paint(true);
     } else if (control === 'cli-model') cliModel = value;
   });
+  root.addEventListener('focusout', event => {
+    if (event.target.localName === 'select') queueMicrotask(() => paint(true));
+  });
   async function dockPanel(dock) {
-    const target = dock === 'workspace-turns' ? 'workspace' : dock;
-    const destination = dock === 'workspace-turns' ? 'turns' : route;
+    const target = ['workspace-turns','workspace-quota'].includes(dock) ? 'workspace' : dock;
+    const destination = dock === 'workspace-turns' ? 'turns' : dock === 'workspace-quota' ? 'quota' : route;
     try {
       await api.invoke('gate_m3_action',{action: target, route: destination, state: captureViewState()});
+      companionBlocked = false;
       if (dock === 'copy-link') speak('linkCopied');
-    } catch { speak('failed', true); }
+      else paint(true);
+    } catch (issue) {
+      if (String(issue?.message ?? issue).includes('companion-space-unavailable')) {
+        moreOpen = false;
+        companionBlocked = true;
+        paint(true);
+        root.querySelector('[data-key="companion-feedback"] button')?.focus();
+      } else speak('failed', true);
+    }
   }
   root.addEventListener('click', async event => {
     const button = event.target.closest?.('button');
+    if (moreOpen && !event.target.closest?.('.m2-more-wrap')) { moreOpen = false; paint(true); }
     if (!button || !root.contains(button)) return;
+    if (button.dataset.period) { await changePrefs({quotaPeriod:button.dataset.period}); return; }
+    if (button.dataset.chat && GUID.test(button.dataset.chat)) {
+      selectedChat = (results?.items ?? chatItems(snapshot.recent)).find(item => item.id === button.dataset.chat) ?? null;
+      paint(true);
+      return;
+    }
     if (button.dataset.route) { navigate(button.dataset.route); return; }
     const command = button.dataset.action;
-    const dock = button.dataset.dock ?? (command === 'dock-workspace' ? 'workspace' : command === 'summary-off' ? 'toggle-summary' : null);
+    const dock = button.dataset.dock ?? (command === 'summary-off' ? 'toggle-summary' : null);
     if (dock) { await dockPanel(dock); return; }
+    if (command === 'toggle-more') { moreOpen = !moreOpen; paint(true); return; }
+    if (command === 'picker-open' || command === 'recover-choose') { openPicker(); return; }
+    if (command === 'picker-close') { pickerOpen = false; paint(true); root.querySelector('[data-action="toggle-more"]')?.focus(); return; }
+    if (command === 'search-older') { await searchChats(results?.hasMore === true && !searchError); return; }
+    if (command === 'confirm-chat' && selectedChat) { await beginPin('gate_pin_recent',{id:selectedChat.id},selectedChat); return; }
+    if (command === 'recover-resume') {
+      try { await api.action('resume-collection'); }
+      catch { speak('failed',true); }
+      return;
+    }
     if (command === 'close-panel') { try { await api.action('close-panel'); } catch { speak('failed', true); } return; }
     if (command === 'settings') { navigate('settings'); return; }
     if (['about','connection','model-budget'].includes(command)) {
@@ -687,8 +928,8 @@ export function createPanel(root, api) {
       const themes = ['system','light','dark'];
       await changePrefs({ theme: themes[(themes.indexOf(pref().theme ?? 'system') + 1) % themes.length] });
     }
-    if (command === 'refresh') await perform('refresh','gate_refresh',{},'updated','failed');
-    if (command === 'unpin') await perform('pin','gate_unpin',{},'unpinAck','failed');
+    if (command === 'refresh' || command === 'recover-retry') await perform('refresh','gate_refresh',{},'updated','failed');
+    if (command === 'unpin') await perform('pin','gate_unpin',{},'unpinAck','failed',() => { confirmedPin = null; pinMessage = ''; });
     if (command === 'paste-pin') {
       try { await pinInput(await api.invoke('gate_paste_link', {})); }
       catch { link ??= ''; speak('clipboardFailed', true); root.querySelector('#m2-deep-link')?.focus(); }
@@ -717,6 +958,7 @@ export function createPanel(root, api) {
     update(value) {
       snapshot = value ?? {};
       applyHandoff(snapshot.viewState);
+      finishPin();
       if (route === 'cli' && cliIdentity !== host().bindingGeneration) {
         cliInfo = undefined;
         cliConfirm = false;
@@ -729,6 +971,13 @@ export function createPanel(root, api) {
       Promise.resolve(api.action('panel-focused')).catch(() => {});
     },
     closeTransient() {
+      if (moreOpen || pickerOpen) {
+        moreOpen = false;
+        pickerOpen = false;
+        paint(true);
+        root.querySelector('[data-action="toggle-more"]')?.focus();
+        return true;
+      }
       if (!cliConfirm && !feedback && !(route === 'context' && link !== null)) return false;
       if (!cliConfirm && !feedback && route === 'context') link = null;
       cliConfirm = false;

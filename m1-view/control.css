@@ -1,0 +1,17 @@
+#control { min-height: 100vh; padding: 18px 20px; background: var(--bg); overflow: auto; }
+#control h1 { margin: 0 0 12px; font-size: 17px; font-weight: 640; }
+.control-state { display: flex; align-items: center; gap: 8px; margin: 0 0 13px; color: var(--muted); }
+.control-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: var(--subtle); }
+#control[data-state="following"] .control-dot { background: var(--success); }
+#control[data-state="paused"] .control-dot { background: var(--warning); }
+.control-tools { display: flex; flex-wrap: wrap; gap: 7px; }
+.control-tools button, .control-notice button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--line); border-radius: 7px; min-height: 31px; padding: 4px 9px; background: var(--bg); color: var(--text); cursor: pointer; }
+.control-tools button:hover, .control-notice button:hover { background: var(--hover); }
+.control-tools .control-primary { background: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 620; }
+.control-tools svg, .control-notice svg { width: 15px; height: 15px; }
+.control-feedback { margin: 9px 0 0; color: var(--muted); min-height: 1.2em; }
+.control-feedback[data-error="true"] { color: var(--danger); }
+#control[data-surface="notice"] { min-height: 0; height: 100vh; padding: 0; background: transparent; }
+.control-notice { margin: 5px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 9px; background: var(--bg); display: flex; align-items: center; gap: 8px; }
+.control-notice strong { flex: 1; min-width: 0; font-size: 12px; }
+.control-notice .control-close { border: 0; padding: 0 3px; min-width: 24px; }

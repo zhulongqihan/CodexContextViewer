@@ -13,7 +13,8 @@ let revision = 0;
 let panelRoute;
 let visibleMenu = false;
 let controller;
-let controllerRoot;
+let panelController;
+let panelRoot;
 let pending = false;
 let repoll = false;
 
@@ -33,15 +34,11 @@ const api = {
     return settings;
   },
   navigate: async route => {
-    try {
-      await api.invoke("gate_navigate", { route });
-      if (config.surface === "panel") {
-        snapshot = { ...snapshot, route };
-        paint();
-        controller?.focus?.();
-      }
-    } catch (error) {
-      if (config.surface === "panel") throw error;
+    await api.invoke("gate_navigate", { route });
+    if (config.surface === "panel") {
+      revision++;
+      snapshot = { ...snapshot, route };
+      paint();
     }
   }
 };
@@ -60,10 +57,20 @@ function paint() {
     const route = snapshot.route || "context";
     const nextMenu = route === "more" || route === "orb-menu";
     if (!controller || nextMenu !== visibleMenu || (nextMenu && panelRoute !== route)) {
-      controllerRoot = document.createElement("div");
-      controllerRoot.className = "daily-stage";
+      let controllerRoot;
+      if (nextMenu) {
+        controllerRoot = document.createElement("div");
+        controller = surfaces.createQuickMenu(controllerRoot, api, route);
+      } else {
+        if (!panelController) {
+          panelRoot = document.createElement("div");
+          panelController = createPanel(panelRoot, api);
+        }
+        controllerRoot = panelRoot;
+        controller = panelController;
+      }
+      controllerRoot.classList.add("daily-stage");
       root.replaceChildren(controllerRoot);
-      controller = nextMenu ? surfaces.createQuickMenu(controllerRoot, api, route) : createPanel(controllerRoot, api);
       visibleMenu = nextMenu;
       panelRoute = null;
     }
@@ -102,7 +109,7 @@ window.addEventListener("ccv-binding-invalidated", event => {
   if (typeof event.detail !== "number" || event.detail < minimum) return;
   minimum = event.detail;
   revision++;
-  snapshot = { ...snapshot, identity: { status: "unknown", bindingGeneration: minimum } };
+  snapshot = { ...snapshot, identity: { status: "unknown", reason: "identity-verification-pending", bindingGeneration: minimum } };
   paint();
   if (bridge) {
     if (pending) repoll = true;

@@ -12,6 +12,7 @@ pub struct Preferences {
     pub bar_offset: [i32; 2],
     pub orb_visible: bool,
     pub orb_position: Option<[i32; 2]>,
+    pub orb_position_ratio: Option<[u16; 2]>,
     pub quota_period: String,
     pub usage_view: String,
 }
@@ -20,7 +21,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             theme: "system".into(), locale: "zh-CN".into(), bar_mode: "complete".into(), bar_offset: [0, 0],
-            orb_visible: true, orb_position: None, quota_period: "auto".into(), usage_view: "tokens".into(),
+            orb_visible: true, orb_position: None, orb_position_ratio: None, quota_period: "auto".into(), usage_view: "tokens".into(),
         }
     }
 }
@@ -33,7 +34,8 @@ impl Preferences {
             matches!(self.quota_period.as_str(), "auto" | "short" | "week" | "both") &&
             matches!(self.usage_view.as_str(), "tokens" | "models" | "cost" | "requests") &&
             (-360..=360).contains(&self.bar_offset[0]) && (-4..=4).contains(&self.bar_offset[1]) &&
-            self.orb_position.is_none_or(|[x, y]| (0..=16384).contains(&x) && (0..=16384).contains(&y))
+            self.orb_position.is_none_or(|[x, y]| (0..=16384).contains(&x) && (0..=16384).contains(&y)) &&
+            self.orb_position_ratio.is_none_or(|[x, y]| x <= 10_000 && y <= 10_000)
     }
 
     pub fn merged(&self, patch: Value) -> Result<Self, String> {
@@ -42,6 +44,9 @@ impl Preferences {
         let combined = combined.as_object_mut().ok_or("settings-invalid")?;
         if patch.keys().any(|name| !combined.contains_key(name)) { return Err("settings-invalid".into()); }
         combined.extend(patch.clone());
+        if patch.contains_key("orbPosition") && !patch.contains_key("orbPositionRatio") {
+            combined.insert("orbPositionRatio".into(), Value::Null);
+        }
         let next: Self = serde_json::from_value(Value::Object(combined.clone())).map_err(|_| "settings-invalid")?;
         if next.valid() { Ok(next) } else { Err("settings-invalid".into()) }
     }
@@ -70,11 +75,23 @@ impl Preferences {
     }
 }
 
-pub fn bar_style(preference: &str, usable_dip: i32) -> (&'static str, i32) {
-    if preference == "hidden" { return ("hidden", 0); }
-    if usable_dip < 640 { return ("entry", 42); }
-    if preference == "compact" || usable_dip < 1000 { return ("compact", 218); }
-    ("complete", 338)
+const BAR_HYSTERESIS: i32 = 20;
+
+fn bar_style(preference: &str, usable_dip: i32, previous: &str) -> &'static str {
+    if preference == "hidden" { return "hidden"; }
+    let compact_at = match previous {
+        "complete" | "compact" => 640 - BAR_HYSTERESIS,
+        "entry" => 640 + BAR_HYSTERESIS,
+        _ => 640,
+    };
+    let complete_at = match previous {
+        "complete" => 1000 - BAR_HYSTERESIS,
+        "compact" | "entry" => 1000 + BAR_HYSTERESIS,
+        _ => 1000,
+    };
+    if usable_dip < compact_at { return "entry"; }
+    if preference == "compact" || usable_dip < complete_at { return "compact"; }
+    "complete"
 }
 
 // Electron reports its draggable title area as HTCAPTION. The tested Store
@@ -137,8 +154,8 @@ fn prefer_verified_caption(known: Option<Frame>, observed: Option<Frame>, interr
     (retained.or(observed), retained.is_none())
 }
 
-pub fn title_bar(preference: &str, usable_dip: i32, band: Frame, dpi: u32, offsets: [i32; 2], occluders: &[Frame]) -> Option<(&'static str, Frame)> {
-    let (variant, _) = bar_style(preference, usable_dip);
+pub fn title_bar(preference: &str, usable_dip: i32, band: Frame, dpi: u32, offsets: [i32; 2], occluders: &[Frame], previous: &str) -> Option<(&'static str, Frame)> {
+    let variant = bar_style(preference, usable_dip, previous);
     let candidates = match variant {
         "complete" => &[("complete",338),("compact",218),("entry",42)][..],
         "compact" => &[("compact",218),("entry",42)],
@@ -162,10 +179,14 @@ pub fn title_bar(preference: &str, usable_dip: i32, band: Frame, dpi: u32, offse
         }
         gaps = next;
     }
+    let rank = |name: &str| match name { "complete" => 3, "compact" => 2, "entry" => 1, _ => 0 };
     for &(variant, span) in candidates {
         let width = dip(span, dpi);
+        // Shrink immediately when measured safe space is lost. Expand only
+        // with spare room so tiny changes at a caption edge do not flash.
+        let min_gap = width + if rank(previous) != 0 && rank(variant) > rank(previous) { dip(BAR_HYSTERESIS, dpi) } else { 0 };
         let target = band.right - width - dip(18,dpi) + dip(offsets[0],dpi);
-        if let Some(left) = gaps.iter().filter(|(left,right)| right - left >= width)
+        if let Some(left) = gaps.iter().filter(|(left,right)| right - left >= min_gap)
             .map(|&(left,right)| target.clamp(left, right - width)).min_by_key(|&left| target.abs_diff(left))
         {
             return Some((variant, Frame { left, top, right: left + width, bottom: top + height }));
@@ -259,12 +280,12 @@ mod tests {
 
     #[test]
     fn native_bar_breakpoints_and_hidden_preference() {
-        assert_eq!(bar_style("complete", 1000), ("complete", 338));
-        assert_eq!(bar_style("complete", 999), ("compact", 218));
-        assert_eq!(bar_style("complete", 640), ("compact", 218));
-        assert_eq!(bar_style("complete", 639), ("entry", 42));
-        assert_eq!(bar_style("compact", 1200), ("compact", 218));
-        assert_eq!(bar_style("hidden", 1200), ("hidden", 0));
+        assert_eq!(bar_style("complete", 1000, ""), "complete");
+        assert_eq!(bar_style("complete", 999, ""), "compact");
+        assert_eq!(bar_style("complete", 640, ""), "compact");
+        assert_eq!(bar_style("complete", 639, ""), "entry");
+        assert_eq!(bar_style("compact", 1200, ""), "compact");
+        assert_eq!(bar_style("hidden", 1200, ""), "hidden");
     }
 
     #[test]
@@ -283,17 +304,17 @@ mod tests {
     #[test]
     fn caption_controls_clamp_offsets_and_reduce_only_when_needed() {
         let band = Frame { left: 420, top: 109, right: 1000, bottom: 144 };
-        let (mode, left) = title_bar("complete", 1450, band, 120, [-360, -4], &[]).unwrap();
-        let (_, right) = title_bar("complete", 1450, band, 120, [360, 4], &[]).unwrap();
+        let (mode, left) = title_bar("complete", 1450, band, 120, [-360, -4], &[], "").unwrap();
+        let (_, right) = title_bar("complete", 1450, band, 120, [360, 4], &[], "").unwrap();
         assert_eq!(mode, "complete");
         assert_eq!(left.left, band.left);
         assert_eq!(left.top, band.top);
         assert_eq!(right.right, band.right);
         assert_eq!(right.bottom, band.bottom);
-        assert_eq!(title_bar("complete", 1450, Frame { left: 720, ..band }, 120, [0,0], &[]).unwrap().0, "compact");
-        assert_eq!(title_bar("complete", 1450, Frame { left: 900, ..band }, 120, [0,0], &[]).unwrap().0, "entry");
-        assert!(title_bar("complete", 1450, Frame { left: 980, ..band }, 120, [0,0], &[]).is_none());
-        assert!(title_bar("hidden", 1450, band, 120, [0,0], &[]).is_none());
+        assert_eq!(title_bar("complete", 1450, Frame { left: 720, ..band }, 120, [0,0], &[], "").unwrap().0, "compact");
+        assert_eq!(title_bar("complete", 1450, Frame { left: 900, ..band }, 120, [0,0], &[], "").unwrap().0, "entry");
+        assert!(title_bar("complete", 1450, Frame { left: 980, ..band }, 120, [0,0], &[], "").is_none());
+        assert!(title_bar("hidden", 1450, band, 120, [0,0], &[], "").is_none());
     }
 
     #[test]
@@ -301,13 +322,28 @@ mod tests {
         let band = Frame { left: 1290, top: 129, right: 2140, bottom: 164 };
         let badge = Frame { left: 1980, top: 125, right: 2120, bottom: 162 };
         let not_on_caption = Frame { left: 1400, top: 165, right: 1980, bottom: 230 };
-        let (mode, shifted) = title_bar("complete", 1450, band, 120, [0,0], &[badge,not_on_caption]).unwrap();
+        let (mode, shifted) = title_bar("complete", 1450, band, 120, [0,0], &[badge,not_on_caption], "").unwrap();
         assert_eq!(mode, "complete");
         assert_eq!(shifted.right, badge.left - dip(5,120));
         assert_eq!(shifted.height(), dip(24,120));
         assert!(shifted.intersect(badge).is_none());
-        assert_eq!(title_bar("complete", 1450, Frame { left: 1700, ..band }, 120, [0,0], &[badge]).unwrap().0, "compact");
-        assert!(title_bar("complete", 1450, band, 120, [0,0], &[band]).is_none());
+        assert_eq!(title_bar("complete", 1450, Frame { left: 1700, ..band }, 120, [0,0], &[badge], "").unwrap().0, "compact");
+        assert!(title_bar("complete", 1450, band, 120, [0,0], &[band], "").is_none());
+    }
+
+    #[test]
+    fn caption_hysteresis_preserves_variant_without_letting_it_overlap() {
+        let band = Frame { left: 50, top: 0, right: 720, bottom: 28 };
+        let mode = |width, band, previous| title_bar("complete", width, band, 96, [0,0], &[], previous).unwrap().0;
+        assert_eq!(mode(992, band, "complete"), "complete");
+        assert_eq!(mode(1008, band, "compact"), "compact");
+        assert_eq!(mode(1020, band, "compact"), "complete");
+        assert_eq!(mode(632, band, "compact"), "compact");
+        assert_eq!(mode(644, band, "entry"), "entry");
+        assert_eq!(mode(660, band, "entry"), "compact");
+        assert_eq!(mode(1100, Frame { right: 386, ..band }, "complete"), "compact");
+        assert_eq!(mode(1100, Frame { right: 397, ..band }, "compact"), "compact");
+        assert_eq!(mode(1100, Frame { right: 408, ..band }, "compact"), "complete");
     }
 
     #[test]

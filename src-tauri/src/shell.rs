@@ -25,6 +25,7 @@ const BAR_HEIGHT: i32 = 36;
 const ORB_EDGE: i32 = 130;
 const PANEL_WIDTH: i32 = 530;
 const PANEL_HEIGHT: i32 = 410;
+const DAILY_PANEL_HEIGHT: i32 = 552;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode { Standalone, Follow, Fixture, Daily }
@@ -155,6 +156,9 @@ struct Session {
     per_monitor_v2: bool,
     preferences: Preferences,
     daily_tray_ready: bool,
+    control: Surface,
+    notice: Surface,
+    notice_since: Option<Instant>,
     orb_tracking: Arc<AtomicBool>,
     last_daily_host: Option<HostTarget>,
 }
@@ -268,14 +272,19 @@ fn pane_frame(left: i32, top: i32, width: i32, height: i32) -> Frame {
     Frame { left, top, right: left + width, bottom: top + height }
 }
 
-fn companion_frame(usable: Frame, work: Frame, dpi: u32, collapsed: bool) -> Frame {
+fn companion_frame(usable: Frame, work: Frame, dpi: u32, collapsed: bool) -> Option<Frame> {
     let margin = dip(12, dpi);
-    let width = dip(484, dpi).min(usable.width()).max(1);
+    let width = dip(if collapsed { 300 } else { 484 }, dpi);
     let available = work.right - usable.right - margin;
-    let x = if available >= width { usable.right + margin } else { (usable.right - margin - width).max(usable.left) };
-    let height = dip(if collapsed { 122 } else { 710 }, dpi).min(usable.height()).max(1);
+    let height = dip(if collapsed { 44 } else { 710 }, dpi).min(usable.height());
+    if available < width || height < dip(44, dpi) { return None; }
     let y = (usable.top + dip(96, dpi)).min(usable.bottom - height);
-    pane_frame(x, y, width, height)
+    Some(pane_frame(usable.right + margin, y, width, height))
+}
+
+fn companion_layout(usable: Frame, work: Frame, dpi: u32, collapsed: bool) -> Option<Frame> {
+    companion_frame(usable, work, dpi, collapsed)
+        .or_else(|| (!collapsed).then(|| companion_frame(usable, work, dpi, true)).flatten())
 }
 
 fn absolute_frame(surface: Surface) -> Option<Frame> {
@@ -287,7 +296,7 @@ fn ensure_shape(surface: &mut Surface, shape: Shape, width: i32, height: i32) ->
     if shape == Shape::Plain { return true; }
     unsafe {
         let region = match shape {
-            Shape::Bar(dpi) => CreateRoundRectRgn(0, 0, width, height, dip(14, dpi), dip(14, dpi)),
+            Shape::Bar(dpi) => CreateRoundRectRgn(0, 0, width, height, dip(16, dpi), dip(16, dpi)),
             Shape::Orb(dpi, expanded, daily) => {
                 let center = i32::min(width, height) / 2;
                 let radius = dip(if daily { 23 } else { 17 }, dpi);
@@ -425,10 +434,29 @@ fn translation(old: &HostView, new: &HostView) -> Option<(Frame, i32, i32)> {
 
 fn orb_frame(usable: Frame, dpi: u32, moved: Option<(i32, i32)>, daily: bool) -> Frame {
     let edge = dip(if daily { 144 } else { ORB_EDGE }, dpi);
-    let (left, top) = moved.map_or((usable.right - edge - dip(20, dpi), usable.bottom - edge - dip(20, dpi)),
+    let bottom_margin = if daily { 124 } else { 20 };
+    let (left, top) = moved.map_or((usable.right - edge - dip(20, dpi), usable.bottom - edge - dip(bottom_margin, dpi)),
         |(x, y)| (usable.left + dip(x, dpi), usable.top + dip(y, dpi)));
     pane_frame(left.clamp(usable.left, (usable.right - edge).max(usable.left)),
         top.clamp(usable.top, (usable.bottom - edge).max(usable.top)), edge, edge)
+}
+
+fn orb_ratio(frame: Frame, usable: Frame) -> [u16; 2] {
+    let normalize = |offset: i32, span: i32| {
+        if span <= 0 { return 0; }
+        ((i64::from(offset.clamp(0, span)) * 10_000 + i64::from(span) / 2) / i64::from(span)) as u16
+    };
+    [normalize(frame.left - usable.left, usable.width() - frame.width()),
+        normalize(frame.top - usable.top, usable.height() - frame.height())]
+}
+
+fn preferred_orb(usable: Frame, dpi: u32, preferences: &Preferences) -> Frame {
+    if let Some([x, y]) = preferences.orb_position_ratio {
+        let edge = dip(144, dpi);
+        let offset = |span: i32, ratio: u16| ((i64::from((span - edge).max(0)) * i64::from(ratio) + 5000) / 10_000) as i32;
+        return pane_frame(usable.left + offset(usable.width(), x), usable.top + offset(usable.height(), y), edge, edge);
+    }
+    orb_frame(usable, dpi, preferences.orb_position.map(|[x, y]| (x, y)), true)
 }
 
 fn orb_occlusion_frame(orb: Frame, dpi: u32, daily: bool, expanded: bool) -> Frame {
@@ -440,7 +468,7 @@ fn orb_occlusion_frame(orb: Frame, dpi: u32, daily: bool, expanded: bool) -> Fra
 
 fn panel_frame(usable: Frame, dpi: u32, daily: bool, menu: bool) -> Frame {
     let width = dip(if daily && menu { 282 } else if daily { 484 } else { PANEL_WIDTH }, dpi).min(usable.width());
-    let height = dip(if daily && menu { 402 } else if daily { 648 } else { PANEL_HEIGHT }, dpi).min(usable.height());
+    let height = dip(if daily && menu { 402 } else if daily { DAILY_PANEL_HEIGHT } else { PANEL_HEIGHT }, dpi).min(usable.height());
     let left = (usable.right - dip(14, dpi) - width).max(usable.left);
     let top = (usable.top + dip(128, dpi)).min(usable.bottom - height);
     pane_frame(left, top, width, height)
@@ -497,7 +525,7 @@ fn apply_update(session: &mut Session, mut update: Update) -> Vec<(String, u64)>
         else { "other" };
     let own: Vec<_> = session.slots.values().flat_map(|slot| [
         slot.bar.window, slot.orb.window, slot.panel.window, slot.workspace.window, slot.companion.window,
-    ]).collect();
+    ]).chain([session.control.window, session.notice.window]).collect();
     session.metrics.win_events = update.events_seen;
     session.metrics.hooks = update.hooks;
     let mut invalidations = Vec::new();
@@ -579,7 +607,8 @@ fn apply_update(session: &mut Session, mut update: Update) -> Vec<(String, u64)>
             invalidations.push((alias.clone(), slot.binding_generation));
         }
         slot.usable = usable;
-        let allow_passive = next.is_some_and(|host| daily_selected == Some(host.hwnd));
+        let allow_passive = update.foreground != session.control.window
+            && next.is_some_and(|host| daily_selected == Some(host.hwnd));
         slot.status = position(slot, view.map_or("host-unavailable", |view| view.state), update.foreground, &own, daily, allow_passive, &session.preferences);
         slot.identity_active = identity_active;
         if old_status != slot.status || old_dpi != slot.dpi || old_frame != slot.bar.frame {
@@ -590,6 +619,16 @@ fn apply_update(session: &mut Session, mut update: Update) -> Vec<(String, u64)>
                     "generation": slot.host.as_ref().map_or(0, |host| host.window_generation),
                     "foregroundScope": foreground_scope,
                 }));
+            }
+        }
+    }
+    if daily && session.preferences.orb_position_ratio.is_none() && session.preferences.orb_position.is_some() {
+        if let Some(slot) = session.slots.values().find(|slot| slot.host.as_ref().is_some_and(|host| Some(host.hwnd) == daily_selected)) {
+            if let Some(usable) = slot.usable.filter(|_| slot.dpi != 0) {
+                let mut next = session.preferences.clone();
+                next.orb_position_ratio = Some(orb_ratio(preferred_orb(usable, slot.dpi, &next), usable));
+                next.orb_position = None;
+                if next.save(&preferences_path()).is_ok() { session.preferences = next; }
             }
         }
     }
@@ -620,12 +659,13 @@ fn apply_tracking(session: &mut Session, tracking: Tracking) -> Vec<(String, u64
                     session.metrics.fast_follow_frames += 1;
                 }
                 if slot.dock == Some(DockKind::Companion) && visibility(slot.companion) {
-                    let frame = companion_frame(usable, new.work.unwrap_or(usable), new.dpi, slot.dock_collapsed);
-                    if slot.companion.frame.width() == frame.width() && slot.companion.frame.height() == frame.height() {
+                    if let Some(frame) = companion_layout(usable, new.work.unwrap_or(usable), new.dpi, slot.dock_collapsed)
+                        .filter(|frame| slot.companion.frame.width() == frame.width() && slot.companion.frame.height() == frame.height()) {
                         let _ = move_surface(&mut slot.companion, frame);
-                    }
+                    } else { hide(slot.companion); }
                 }
                 slot.usable = Some(usable);
+                slot.dock_work = new.work;
                 *old = new;
             } else if same_target(slot.host.as_ref(), Some(&new.target)) {
                 // A DPI, resize or viewport change cannot reuse the previous layout.
@@ -680,7 +720,7 @@ fn rail_placement(slot: &mut Slot, usable: Frame, dpi: u32, daily: bool, prefere
     let mut occupied = host::occluding_frames(host.hwnd, own, band);
     if slot.panel_open && visibility(slot.panel) { occupied.push(slot.panel.frame); }
     occupied.extend(covered);
-    title_bar(&preferences.bar_mode, logical_width(usable, dpi), band, dpi, preferences.bar_offset, &occupied).unwrap_or(hidden)
+    title_bar(&preferences.bar_mode, logical_width(usable, dpi), band, dpi, preferences.bar_offset, &occupied, slot.bar_variant).unwrap_or(hidden)
 }
 
 fn position(slot: &mut Slot, status: &'static str, foreground: isize, own: &[isize], daily: bool, allow_passive: bool, preferences: &Preferences) -> &'static str {
@@ -718,9 +758,10 @@ fn position(slot: &mut Slot, status: &'static str, foreground: isize, own: &[isi
     let companion = if daily && active && slot.dock == Some(DockKind::Companion)
         && same_target(slot.host.as_ref(), slot.dock_origin.as_ref())
     {
-        let frame = companion_frame(usable, slot.dock_work.unwrap_or(usable), dpi, slot.dock_collapsed);
-        let shown = !host::obscured(host, own, frame) && show_at(&mut slot.companion, frame, Shape::Plain, false);
-        if shown { Some(frame) } else { hide(slot.companion); None }
+        let frame = companion_layout(usable, slot.dock_work.unwrap_or(usable), dpi, slot.dock_collapsed)
+            .filter(|&frame| !host::obscured(host, own, frame) && show_at(&mut slot.companion, frame, Shape::Plain, false));
+        if frame.is_none() { hide(slot.companion); }
+        frame
     } else { hide(slot.companion); None };
     let panel_status = if slot.panel_open {
         let frame = panel_frame(usable, dpi, daily, is_menu(slot.route));
@@ -741,8 +782,7 @@ fn position(slot: &mut Slot, status: &'static str, foreground: isize, own: &[isi
     let (variant, bar) = rail_placement(slot, usable, dpi, daily, preferences, own, companion);
     slot.bar_variant = variant;
     let width = bar.width();
-    let saved = preferences.orb_position.map(|[x, y]| (x, y));
-    let orb = orb_frame(usable, dpi, slot.dragged.or(saved), daily);
+    let orb = if daily { preferred_orb(usable, dpi, preferences) } else { orb_frame(usable, dpi, slot.dragged, false) };
     let rail_occluded = !daily && width > 0 && host::obscured(host, own, bar);
     if rail_occluded && !daily {
         hide_nonpanel(slot);
@@ -814,18 +854,21 @@ mod movement_tests {
     }
 
     #[test]
-    fn m3_companion_chooses_side_space_then_stays_inside_host() {
+    fn companion_has_no_overlap_fallback() {
         let host = Frame { left: 60, top: 35, right: 1260, bottom: 965 };
         let monitor = Frame { left: 0, top: 0, right: 2400, bottom: 980 };
-        let outside = companion_frame(host, monitor, 120, false);
+        let outside = companion_frame(host, monitor, 120, false).unwrap();
         assert_eq!(outside.width(), dip(484,120));
         assert_eq!(outside.left, host.right + dip(12,120));
         assert_eq!(outside.height(), dip(710,120));
-        let inside = companion_frame(host, Frame { right: 1320, ..monitor }, 120, true);
-        assert_eq!(inside.right, host.right - dip(12,120));
-        assert_eq!(inside.height(), dip(122,120));
-        assert_eq!(inside.intersect(host), Some(inside));
-        assert_eq!(companion_frame(Frame { right: 360, ..host }, monitor, 120, false).width(), 300);
+        assert!(outside.intersect(host).is_none());
+        assert!(companion_frame(host, Frame { right: 1320, ..monitor }, 120, true).is_none());
+        let summary = companion_frame(host, Frame { right: 1720, ..monitor }, 120, true).unwrap();
+        assert_eq!(summary.height(), dip(44,120));
+        assert!(summary.intersect(host).is_none());
+        assert!(companion_frame(host, Frame { right: 1720, ..monitor }, 120, false).is_none());
+        assert_eq!(companion_layout(host, Frame { right: 1720, ..monitor }, 120, false), Some(summary));
+        assert_eq!(companion_layout(host, Frame { right: 1320, ..monitor }, 120, false), None);
     }
 
     #[test]
@@ -860,11 +903,14 @@ mod movement_tests {
     }
 
     #[test]
-    fn native_orb_landing_clamps_in_logical_units_after_motion() {
+    fn native_orb_clamps_every_frame_and_reuses_relative_landing() {
         let clip = pane_frame(230, 100, 1000, 800);
         let drag = NativeDrag { began: Instant::now(), started: POINT { x: 490, y: 330 }, initial: pane_frame(400, 240, 180, 180), moved: true };
-        assert_eq!(orb_landing(&drag, POINT { x: 630, y: 550 }, clip, 120), [248, 288]);
-        assert_eq!(orb_landing(&drag, POINT { x: 0, y: 1900 }, clip, 120), [0, 496]);
+        let edge = orb_landing(&drag, POINT { x: 0, y: 1900 }, clip);
+        assert_eq!(orb_ratio(edge, clip), [0, 10_000]);
+        let prefs = Preferences { orb_position_ratio: Some([5_000, 5_000]), ..Preferences::default() };
+        assert_eq!(preferred_orb(clip, 120, &prefs), pane_frame(640, 410, 180, 180));
+        assert!(preferred_orb(clip, 120, &Preferences::default()).bottom <= clip.bottom - dip(124,120));
     }
 
     #[test]
@@ -987,6 +1033,7 @@ fn gate_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
                 "summaryPinned": slot.summary_pinned,
                 "viewState": if shown && window.label().starts_with("panel-") { slot.view_state.clone() } else { Value::Null },
                 "scope": scope_view(slot, alias, slot.host.as_ref(), &Value::Null),
+                "companionNeedsSpace": needs_companion_space(slot),
                 "orbNarrow": slot.usable.is_some_and(|bounds| logical_width(bounds, slot.dpi) < 370),
                 "hostTheme": slot.host.as_ref().and_then(host::dark_theme),
         });
@@ -1007,6 +1054,7 @@ fn gate_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         value["reducedMotion"] = crate::release_settings::current()["preferences"]["reducedMotion"].clone();
     }
     value["viewerVersion"] = json!(crate::release_settings::VERSION);
+    value["collectionStatus"] = shared.services.collection_health()["state"].clone();
     if let Some(status) = value["identity"]["status"].as_str().map(str::to_owned) {
         value["scope"]["status"] = json!(status);
         value["scope"]["bound"] = json!(matches!(status.as_str(), "bound" | "pinned"));
@@ -1035,7 +1083,9 @@ fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         });
         let value = json!({
             "mode": if label.starts_with("companion-") { "companion" } else { "workspace" },
-            "route": slot.route, "viewState": slot.view_state, "expanded": !slot.dock_collapsed,
+            "route": slot.route, "viewState": slot.view_state,
+            "expanded": !slot.dock_collapsed && !needs_companion_space(slot),
+            "companionNeedsSpace": needs_companion_space(slot),
             "summaryPinned": slot.summary_pinned, "preferences": session.preferences,
             "scope": scope_view(slot,alias,target.as_ref(),&Value::Null),
             "surfaceVisible": shown, "hostTheme": target.as_ref().and_then(host::dark_theme),
@@ -1064,6 +1114,7 @@ fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         value["workbenchLayout"] = shared.workbench_layout.lock().unwrap().clone();
         value["analyticsSettings"] = shared.analytics_settings.lock().unwrap().clone();
         value["viewerVersion"] = json!(crate::release_settings::VERSION);
+        value["collectionStatus"] = shared.services.collection_health()["state"].clone();
         if shared.integration_targets.is_empty() && !shared.services.evidence_mode() {
             value["releaseReminder"] = crate::release_settings::reminder(&value["identity"]);
             value["reducedMotion"] = crate::release_settings::current()["preferences"]["reducedMotion"].clone();
@@ -1079,6 +1130,12 @@ fn m3_source(slot: &Slot, label: &str) -> Option<Surface> {
         "companion" if slot.dock == Some(DockKind::Companion) => Some(slot.companion),
         _ => None,
     }.filter(|surface| visibility(*surface) && unsafe { GetForegroundWindow() } as isize == surface.window)
+}
+
+fn needs_companion_space(slot: &Slot) -> bool {
+    slot.dock == Some(DockKind::Companion) && slot.usable.zip(slot.dock_work).is_some_and(|(usable, work)| {
+        companion_frame(usable, work, slot.dpi, false).is_none()
+    })
 }
 
 fn can_return_to(host: &HostTarget, fixtures: &[(isize,u32)]) -> bool {
@@ -1254,6 +1311,10 @@ async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, r
         shared.services.refresh();
         return Ok(json!({"ok":true}));
     }
+    if action == "resume-collection" {
+        shared.services.resume()?;
+        return Ok(json!({"ok":true}));
+    }
     if action == "save-layout" {
         if !shared.integration_targets.is_empty() { return Err("fixture-layout-write-disabled".into()); }
         let mut layout = shared.workbench_layout.lock().unwrap();
@@ -1284,6 +1345,13 @@ async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, r
         "companion" => Some(DockKind::Companion),
         _ => None,
     };
+    if selected == Some(DockKind::Companion) {
+        let session = shared.session.lock().unwrap();
+        let slot = &session.slots[alias];
+        if slot.usable.zip(slot.dock_work).and_then(|(usable, work)| companion_frame(usable, work, slot.dpi, false)).is_none() {
+            return Err("companion-space-unavailable".into());
+        }
+    }
     if let Some(kind) = selected { ensure_dock_window(&app, &shared, alias, kind)?; }
     let route = route.as_deref().map(|route| dock_route(route).ok_or("unknown-route")).transpose()?;
     let state = if action == "open-thread" { state } else { state.map(bounded_view_state).transpose()? };
@@ -1331,7 +1399,7 @@ fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, route: Option
                         }
                         visibility(target_window)
                     } else {
-                        let frame = companion_frame(usable, slot.dock_work.unwrap_or(usable), slot.dpi, false);
+                        let frame = companion_frame(usable, slot.dock_work.unwrap_or(usable), slot.dpi, false).ok_or("companion-space-unavailable")?;
                         show_at(dock_surface(slot, kind), frame, Shape::Plain, true)
                     };
                     if !opened { return Err("viewer-window-unavailable".into()); }
@@ -1362,11 +1430,23 @@ fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, route: Option
                         if IsIconic(handle) != 0 { ShowWindow(handle, SW_RESTORE); }
                         if SetForegroundWindow(handle) == 0 && GetForegroundWindow() != handle { return Err("host-focus-unavailable".into()); }
                     }
-                    clear_dock(slot);
-                    clear_transient(slot);
+                    if label.starts_with("panel-") { clear_transient(slot); }
                     slot.focus_returns += 1;
                 }
-                "collapse" | "expand" if slot.dock.is_some() => { slot.dock_collapsed = action == "collapse"; }
+                "close-companion" if slot.dock == Some(DockKind::Companion) => {
+                    clear_dock(slot);
+                    if let Some(host) = return_host.filter(|host| host::visible_frame(host.hwnd).is_some()) {
+                        unsafe { SetForegroundWindow(hwnd(host.hwnd)); }
+                    }
+                }
+                "collapse" | "expand" if slot.dock.is_some() => {
+                    let collapsed = action == "collapse";
+                    if !collapsed && slot.dock == Some(DockKind::Companion)
+                        && slot.usable.zip(slot.dock_work).and_then(|(usable, work)| companion_frame(usable, work, slot.dpi, false)).is_none() {
+                        return Err("companion-space-unavailable".into());
+                    }
+                    slot.dock_collapsed = collapsed;
+                }
                 "toggle-summary" => { slot.summary_pinned = !slot.summary_pinned; }
                 "navigate" | "save-state" => {}
                 _ => return Err("unknown-viewer-action".into()),
@@ -1395,8 +1475,14 @@ fn change_pin(window: &WebviewWindow, app: &AppHandle, shared: &Shared, change: 
     let alias = alias_for(window.label());
     let generation = {
         let mut session = shared.session.lock().unwrap();
-        if !session.mode.supplies_identity() || !window.label().starts_with("panel-") { return Err("fixture-has-no-live-identity".into()); }
+        if !session.mode.supplies_identity() { return Err("fixture-has-no-live-identity".into()); }
         let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
+        let foreground = unsafe { GetForegroundWindow() } as isize;
+        let active_panel = window.label().starts_with("panel-") && slot.panel_open && visibility(slot.panel) && foreground == slot.panel.window;
+        let clicked_rail = matches!(change, PinChange::Clear) && window.label().starts_with("bar-")
+            && slot.host.as_ref().is_some_and(|host| host.hwnd == foreground || slot.bar.window == foreground)
+            && hit_visible_surface(slot.bar);
+        if !active_panel && !clicked_rail { return Err("viewer-not-active".into()); }
         let cause = match change {
             PinChange::Link(link) => { shared.services.pin(slot.host.as_ref(), link)?; "manual-pin" }
             PinChange::Recent(id) => { shared.services.pin_recent(slot.host.as_ref(), id)?; "manual-pin" }
@@ -1425,6 +1511,20 @@ fn gate_unpin(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>) 
 #[tauri::command]
 fn gate_pin_recent(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>, id: String) -> Result<(), String> {
     change_pin(&window, &app, &shared, PinChange::Recent(&id))
+}
+
+#[tauri::command]
+fn gate_search_sessions(window: WebviewWindow, shared: State<'_, Shared>, query: String, offset: usize) -> Result<Value, String> {
+    {
+        let session = shared.session.lock().unwrap();
+        let slot = session.slots.get(alias_for(window.label())).ok_or("unknown-surface")?;
+        if session.mode != Mode::Daily || !window.label().starts_with("panel-") || !slot.panel_open
+            || !visibility(slot.panel) || unsafe { GetForegroundWindow() } as isize != slot.panel.window {
+            return Err("viewer-not-active".into());
+        }
+    }
+    if query.chars().count() > 200 || offset > 100_000 { return Err("invalid-search".into()); }
+    Ok(shared.services.search_sessions(&query, offset))
 }
 
 #[tauri::command]
@@ -1480,11 +1580,11 @@ fn pointer() -> Option<POINT> {
 
 fn drag_origin(slot: &Slot, coordinates: Option<(f64, f64)>) -> Option<POINT> {
     let frame = slot.orb.frame;
-    if let Some((x, y)) = coordinates.filter(|(x, y)| (0.0..=144.0).contains(x) && (0.0..=144.0).contains(y)) {
+    if let Some((x, y)) = coordinates.filter(|(x, y)| (58.0..=86.0).contains(x) && (50.0..=69.0).contains(y)) {
         let scale = f64::from(slot.dpi) / 96.0;
         Some(POINT { x: frame.left + (x * scale).round() as i32, y: frame.top + (y * scale).round() as i32 })
     } else {
-        pointer()
+        None
     }
 }
 
@@ -1506,13 +1606,14 @@ fn track_native_orb(slot: &mut Slot, point: POINT, foreground: isize) -> bool {
             if ensure_shape(&mut slot.orb, shape, frame.width(), frame.height()) { slot.orb.shape = shape; }
         }
     }
-    let destination = translated(drag.initial, dx, dy);
+    let Some(usable) = slot.usable else { return false; };
+    let destination = orb_landing(drag, point, usable);
     move_surface(&mut slot.orb, destination)
 }
 
 fn finish_native_orb(slot: &mut Slot, point: POINT, foreground: isize, preferences: &mut Preferences) -> Result<bool, String> {
     track_native_orb(slot, point, foreground);
-    let Some(drag) = slot.native_drag.take().filter(|drag| drag.moved) else { return Ok(false); };
+    if !slot.native_drag.take().is_some_and(|drag| drag.moved) { return Ok(false); }
     orb_keyboard(slot.orb, false);
     if foreground != slot.orb.window && !slot.host.as_ref().is_some_and(|host| foreground == host.hwnd) {
         return Ok(false);
@@ -1520,18 +1621,19 @@ fn finish_native_orb(slot: &mut Slot, point: POINT, foreground: isize, preferenc
     if foreground == slot.orb.window { return_from_orb(slot); }
     if let Some(usable) = slot.usable {
         let mut updated = preferences.clone();
-        updated.orb_position = Some(orb_landing(&drag, point, usable, slot.dpi));
+        updated.orb_position = None;
+        updated.orb_position_ratio = Some(orb_ratio(slot.orb.frame, usable));
         updated.save(&preferences_path()).map_err(|_| "settings-save-failed")?;
         *preferences = updated;
     }
     Ok(true)
 }
 
-fn orb_landing(drag: &NativeDrag, point: POINT, usable: Frame, dpi: u32) -> [i32; 2] {
-    let to_dip = |px: i32| (i64::from(px) * 96 / i64::from(dpi.max(1))) as i32;
-    let x = to_dip(drag.initial.left + point.x - drag.started.x - usable.left);
-    let y = to_dip(drag.initial.top + point.y - drag.started.y - usable.top);
-    [x.clamp(0, (to_dip(usable.width()) - 144).max(0)), y.clamp(0, (to_dip(usable.height()) - 144).max(0))]
+fn orb_landing(drag: &NativeDrag, point: POINT, usable: Frame) -> Frame {
+    let width = drag.initial.width();
+    let height = drag.initial.height();
+    pane_frame((drag.initial.left + point.x - drag.started.x).clamp(usable.left, (usable.right - width).max(usable.left)),
+        (drag.initial.top + point.y - drag.started.y).clamp(usable.top, (usable.bottom - height).max(usable.top)), width, height)
 }
 
 fn return_from_orb(slot: &mut Slot) {
@@ -1623,11 +1725,15 @@ fn apply_action(session: &mut Session, label: &str, action: &str, coordinates: O
                     || (foreground == slot.orb.window && slot.orb_returns_to_host);
             }
             slot.panel_focus_ready = false;
-            slot.panel_open = show_at(&mut slot.panel, panel_frame(slot.usable.unwrap(), slot.dpi, daily, is_menu(slot.route)), Shape::Plain, true);
-            if slot.panel_open {
-                if daily { clear_dock(slot); }
-                unsafe { SetForegroundWindow(hwnd(slot.panel.window)) };
+            if !show_at(&mut slot.panel, panel_frame(slot.usable.unwrap(), slot.dpi, daily, is_menu(slot.route)), Shape::Plain, true) {
+                return Err("viewer-window-unavailable".into());
             }
+            slot.panel_open = true;
+            if daily {
+                slot.expanded = false;
+                orb_keyboard(slot.orb, false);
+            }
+            unsafe { SetForegroundWindow(hwnd(slot.panel.window)) };
         }
         "panel-focused" if label.starts_with("panel-") && slot.panel_open => {
             slot.panel_focus_ready = true;
@@ -1656,8 +1762,34 @@ fn gate_action(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>,
     x: Option<f64>, y: Option<f64>) -> Result<(), String> {
     if action == "exit" { app.exit(0); return Ok(()); }
     if action == "close-panel" && window.label() == "panel-standalone" { app.exit(0); return Ok(()); }
-    let invalidations = apply_action(&mut shared.session.lock().unwrap(), window.label(), &action, x.zip(y))?;
+    if action == "resume-collection" {
+        let session = shared.session.lock().unwrap();
+        if session.mode != Mode::Daily || !window.label().starts_with("panel-") || session.slots.get(alias_for(window.label()))
+            .and_then(|slot| m3_source(slot, window.label())).is_none() {
+            return Err("viewer-not-active".into());
+        }
+        drop(session);
+        return shared.services.resume();
+    }
+    let (invalidations, notice) = {
+        let mut session = shared.session.lock().unwrap();
+        let notice = (action == "orb-hide").then(|| {
+            let slot = session.slots.get(alias_for(window.label()))?;
+            let access = match window.label().split_once('-')?.0 {
+                "panel" => slot.route == "orb-menu" && m3_source(slot, window.label()).is_some(),
+                "orb" => hit_visible_surface(slot.orb) || unsafe { GetForegroundWindow() } as isize == slot.orb.window,
+                _ => false,
+            };
+            (access && slot.orb.window != 0)
+                .then(|| (slot.orb.frame, slot.dpi, slot.dock_work.unwrap_or(slot.usable.unwrap_or(slot.orb.frame))))
+        }).flatten();
+        if action == "orb-hide" && notice.is_none() { return Err("viewer-not-active".into()); }
+        let invalidations = apply_action(&mut session, window.label(), &action, x.zip(y))?;
+        if action == "orb-show" { hide_orb_notice(&mut session); }
+        (invalidations, notice)
+    };
     notify_invalidations(&app, invalidations);
+    if let Some((orb, dpi, work)) = notice { show_orb_notice(&app, &shared, orb, dpi, work); }
     if action == "toggle-orb" && window.hwnd().is_ok_and(|native| unsafe { GetForegroundWindow() } as isize == native.0 as isize) {
         let _ = window.as_ref().set_focus();
     }
@@ -1687,9 +1819,15 @@ fn gate_navigate(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared
         let mut session = shared.session.lock().unwrap();
         if session.mode != Mode::Daily { return Err("daily-mode-required".into()); }
         let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
+        let old_route = slot.route;
         slot.route = route;
-        slot.expanded = false;
-        apply_action(&mut session, window.label(), "open-panel", None)?
+        match apply_action(&mut session, window.label(), "open-panel", None) {
+            Ok(invalidations) => invalidations,
+            Err(error) => {
+                session.slots.get_mut(alias).unwrap().route = old_route;
+                return Err(error);
+            }
+        }
     };
     notify_invalidations(&app, invalidations);
     focus_panel(&app, alias);
@@ -1705,11 +1843,154 @@ fn gate_preferences(app: AppHandle, shared: State<'_, Shared>, patch: Value) -> 
         next.save(&preferences_path()).map_err(|_| "settings-save-failed")?;
         session.preferences = next.clone();
         if !next.orb_visible { for slot in session.slots.values_mut() { slot.expanded = false; } }
+        if next.orb_visible { hide_orb_notice(&mut session); }
         let update = session.last.clone();
         (next, apply_update(&mut session, update))
     };
     notify_invalidations(&app, invalidations);
     Ok(preferences)
+}
+
+fn show_control(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("control-A") {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.as_ref().set_focus();
+        let _ = window.eval("window.dispatchEvent(new Event('ccv-control-opened'));");
+    }
+}
+
+fn hide_orb_notice(session: &mut Session) {
+    session.notice_since = None;
+    hide(session.notice);
+}
+
+fn show_orb_notice(app: &AppHandle, shared: &Shared, orb: Frame, dpi: u32, work: Frame) {
+    if work.width() <= 0 || work.height() <= 0 { return; }
+    let width = work.width().min(dip(270,dpi));
+    let height = work.height().min(dip(76,dpi));
+    let left = (orb.left + (orb.width() - width) / 2).clamp(work.left, work.right - width);
+    let top = (orb.top - height - dip(4,dpi)).clamp(work.top, work.bottom - height);
+    let now = Instant::now();
+    {
+        let mut session = shared.session.lock().unwrap();
+        if session.preferences.orb_visible { return; }
+        if !show_at(&mut session.notice, Frame { left, top, right: left + width, bottom: top + height }, Shape::Plain, false) { return; }
+        session.notice_since = Some(now);
+    }
+    if let Some(window) = app.get_webview_window("notice-A") {
+        let _ = window.eval("window.dispatchEvent(new Event('ccv-control-opened'));");
+    }
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(6));
+        let ui = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            let shared = ui.state::<Shared>();
+            let mut session = shared.session.lock().unwrap();
+            if session.notice_since == Some(now) { hide_orb_notice(&mut session); }
+        });
+    });
+}
+
+#[tauri::command]
+fn gate_control_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
+    if !matches!(window.label(), "control-A" | "notice-A") { return Value::Null; }
+    let session = shared.session.lock().unwrap();
+    let host_available = session.slots.values().any(|slot| slot.usable.is_some());
+    let health = shared.services.collection_health();
+    let state = match health["state"].as_str() {
+        Some("paused") => "paused",
+        _ if host_available => "following",
+        _ => "waiting",
+    };
+    json!({
+        "state": state, "hostAvailable": host_available, "collectionStatus": health["state"],
+        "preferences": session.preferences, "viewerVersion": crate::release_settings::VERSION,
+        "notice": (window.label() == "notice-A" && session.notice_since.is_some()).then_some("orb-hidden"),
+    })
+}
+
+fn control_source(session: &Session, label: &str) -> Option<Surface> {
+    let foreground = unsafe { GetForegroundWindow() } as isize;
+    match label {
+        "control-A" if visibility(session.control) && foreground == session.control.window => Some(session.control),
+        "notice-A" if session.notice_since.is_some() && hit_visible_surface(session.notice) => Some(session.notice),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+async fn gate_control_action(window: WebviewWindow, app: AppHandle, action: String) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    let label = window.label();
+    {
+        let session = shared.session.lock().unwrap();
+        if control_source(&session, label).is_none() { return Err("viewer-not-active".into()); }
+    }
+    if label == "notice-A" && !matches!(action.as_str(), "restore-orb" | "close") { return Err("unknown-viewer-action".into()); }
+    match action.as_str() {
+        "resume" => shared.services.resume(),
+        "restore-orb" => gate_preferences(app.clone(), shared, json!({"orbVisible":true})).map(|_| ()),
+        "restore-bar" => gate_preferences(app.clone(), shared, json!({"barMode":"complete"})).map(|_| ()),
+        "close" => {
+            let mut session = shared.session.lock().unwrap();
+            if label == "notice-A" { hide_orb_notice(&mut session); }
+            else { hide(session.control); }
+            Ok(())
+        }
+        "workspace" | "settings" => {
+            let route = if action == "settings" { "settings" } else { "context" };
+            let alias = {
+                let session = shared.session.lock().unwrap();
+                session.slots.iter().filter(|(_, slot)| slot.usable.is_some())
+                    .max_by_key(|(_, slot)| same_target(slot.host.as_ref(), session.last_daily_host.as_ref()))
+                    .map(|(alias, _)| alias.clone()).unwrap_or_else(|| "A".to_owned())
+            };
+            ensure_dock_window(&app, &shared, &alias, DockKind::Workspace)?;
+            let ui = app.clone();
+            let (send, receive) = std::sync::mpsc::sync_channel(1);
+            app.run_on_main_thread(move || {
+                let _ = send.send(open_control_workspace(&ui, &alias, route));
+            }).map_err(|_| "viewer-dispatch-unavailable")?;
+            tauri::async_runtime::spawn_blocking(move || receive.recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| Err("viewer-dispatch-timeout".into())))
+                .await.map_err(|_| "viewer-dispatch-unavailable".to_owned())?
+        }
+        _ => Err("unknown-viewer-action".into()),
+    }
+}
+
+fn open_control_workspace(app: &AppHandle, alias: &str, route: &'static str) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    let invalidations = {
+        let mut session = shared.session.lock().unwrap();
+        if control_source(&session, "control-A").is_none() { return Err("viewer-not-active".into()); }
+        let control = session.control;
+        let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
+        let workspace = slot.workspace;
+        let handle = hwnd(workspace.window);
+        unsafe { ShowWindow(handle, if IsIconic(handle) == 0 { SW_SHOW } else { SW_RESTORE }); }
+        if !visibility(workspace) { return Err("viewer-window-unavailable".into()); }
+        clear_transient(slot);
+        hide(slot.companion);
+        slot.route = route;
+        slot.dock = Some(DockKind::Workspace);
+        slot.dock_origin = slot.host.clone().filter(|host| slot.usable.is_some() && can_return_to(host, &shared.integration_targets));
+        slot.dock_collapsed = false;
+        unsafe { SetForegroundWindow(handle); }
+        hide(control);
+        let update = session.last.clone();
+        apply_update(&mut session, update)
+    };
+    notify_invalidations(app, invalidations);
+    if let Some(window) = app.get_webview_window(&format!("workspace-{alias}")) {
+        let _ = window.set_focus();
+        let _ = window.as_ref().set_focus();
+        let _ = window.eval("window.dispatchEvent(new Event('ccv-m3-opened'));");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1777,6 +2058,9 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
     let daily = mode == Mode::Daily;
     let workspace = kind == "workspace";
     let dock = workspace || kind == "companion";
+    let control = kind == "control";
+    let notice = kind == "notice";
+    let decorated = standalone || workspace || control;
     let label = format!("{kind}-{alias}");
     let script = format!("window.CCV_GATE = {};", json!({"surface": kind, "windowAlias": alias}));
     let (width, height) = match kind {
@@ -1784,27 +2068,32 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
         "orb" => if daily { (144,144) } else { (ORB_EDGE, ORB_EDGE) },
         "workspace" => (1260, 860),
         "companion" => (484, 710),
-        _ => if daily { (484,648) } else { (PANEL_WIDTH, PANEL_HEIGHT) },
+        "control" => (390, 255),
+        "notice" => (270, 76),
+        _ => if daily { (484,DAILY_PANEL_HEIGHT) } else { (PANEL_WIDTH, PANEL_HEIGHT) },
     };
-    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(if dock { "workbench.html" } else if daily { "daily.html" } else { "index.html" }.into()))
+    let page = if control || notice { "control.html" } else if dock { "workbench.html" } else if daily { "daily.html" } else { "index.html" };
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
         .title(if daily { "Codex Context Viewer" } else if standalone { "Codex Context Viewer M1 Gate" } else { "Context Viewer gate surface" })
         .data_directory(folder.to_owned())
         .initialization_script(&script)
         .inner_size(f64::from(width), f64::from(height))
-        .decorations(standalone || workspace)
-        .transparent(!workspace && !standalone && (daily || kind != "panel"))
+        .decorations(decorated)
+        .transparent(!decorated && (daily || kind != "panel"))
         .resizable(standalone || workspace)
         .focused(standalone && crate::PORTABLE_DATA.get().is_none())
-        .focusable(kind == "panel" || dock)
-        .skip_taskbar(!standalone && !workspace)
+        .focusable(kind == "panel" || dock || control)
+        .skip_taskbar(!decorated)
         .visible(standalone)
         .devtools(false)
         .on_navigation(|url| url.scheme() == "tauri" || (
             matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")
         ));
-    let window = if workspace { builder.min_inner_size(624., 520.).center().build()? } else { builder.build()? };
+    let window = if workspace { builder.min_inner_size(624., 520.).center().build()? }
+        else if control { builder.center().build()? }
+        else { builder.build()? };
     let number = window.hwnd()?.0 as isize;
-    if matches!(kind,"bar" | "orb") {
+    if matches!(kind,"bar" | "orb" | "notice") {
         unsafe {
             let native = hwnd(number);
             let styles = GetWindowLongPtrW(native, GWL_EXSTYLE);
@@ -1827,6 +2116,15 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
                 notify_invalidations(&app, changed);
             }
         });
+    } else if control {
+        let window = window.clone();
+        let events = window.clone();
+        events.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        });
     }
     Ok(Surface { window: number, ..Surface::default() })
 }
@@ -1844,11 +2142,12 @@ fn is_region_active(surface: Surface) -> bool {
 
 fn create_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
     use tauri::menu::{Menu, MenuItem};
-    use tauri::tray::TrayIconBuilder;
+    use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+    let control = MenuItem::with_id(app, "open-control", "打开 Viewer  /  Open Viewer", true, None::<&str>)?;
     let restore = MenuItem::with_id(app, "restore-orb", "显示悬浮圆球  /  Show orb", true, None::<&str>)?;
     let show_bar = MenuItem::with_id(app, "restore-bar", "显示控制条  /  Show bar", true, None::<&str>)?;
     let exit = MenuItem::with_id(app, "daily-exit", "退出 Viewer  /  Exit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&restore, &show_bar, &exit])?;
+    let menu = Menu::with_items(app, &[&control, &restore, &show_bar, &exit])?;
     let mut pixels = Vec::with_capacity(32 * 32 * 4);
     for y in 0..32i32 { for x in 0..32i32 {
         let distance = (x * 2 - 31).pow(2) + (y * 2 - 31).pow(2);
@@ -1859,9 +2158,15 @@ fn create_tray(app: &AppHandle) -> Result<(), Box<dyn Error>> {
     TrayIconBuilder::with_id("viewer-daily")
         .icon(tauri::image::Image::new_owned(pixels, 32, 32))
         .tooltip("Codex Context Viewer")
-        .menu(&menu).show_menu_on_left_click(true)
+        .menu(&menu).show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            if matches!(event, TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }) {
+                show_control(tray.app_handle());
+            }
+        })
         .on_menu_event(|app, event| {
             let patch = match event.id().as_ref() {
+                "open-control" => { show_control(app); return; }
                 "daily-exit" => { app.exit(0); return; }
                 "restore-orb" => json!({"orbVisible":true}),
                 "restore-bar" => json!({"barMode":"complete"}),
@@ -1932,21 +2237,31 @@ fn report(session: &Session, released: bool, identity_probes: Vec<Value>, daily_
 
 pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>> {
     let version = tauri::webview_version().unwrap_or_else(|_| "unavailable".into());
-    let services = Services::new(options.data_root, options.identity_worker, &options.root);
+    let services = if options.mode == Mode::Daily {
+        Services::new_with_resume(options.data_root, options.identity_worker, &options.root, true)
+    } else {
+        Services::new(options.data_root, options.identity_worker, &options.root)
+    };
     let orb_tracking = Arc::new(AtomicBool::new(false));
-    let gate_stop = (services.evidence_mode() || options.mode == Mode::Daily || crate::PORTABLE_DATA.get().is_some())
-        .then(|| options.root.join("gate-stop.tmp"));
+    let collection_path = (options.mode == Mode::Daily).then(|| options.root.join("viewer-collection-state.tmp"));
+    let collection_on_exit = collection_path.clone();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let setup_shutdown = shutdown.clone();
     let integration_targets = match &options.scope {
         Scope::Owned(targets) if options.mode == Mode::Fixture && std::env::var("CCV_M3_INTEGRATION").as_deref() == Ok("1") => targets.clone(),
         _ => Vec::new(),
     };
     let integration = !integration_targets.is_empty();
     let mode = if integration { Mode::Daily } else { options.mode };
+    let gate_stop = (services.evidence_mode() || mode == Mode::Daily || crate::PORTABLE_DATA.get().is_some())
+        .then(|| options.root.join("gate-stop.tmp"));
+    let gate_show = (mode == Mode::Daily).then(|| options.root.join("gate-show.tmp"));
     let session = Arc::new(Mutex::new(Session {
         mode, began: Instant::now(), slots: BTreeMap::new(),
         metrics: Metrics::default(), last: Update::default(), webview_version: version, per_monitor_v2,
         preferences: if options.mode == Mode::Daily { Preferences::load(&preferences_path()) } else { Preferences::default() },
         daily_tray_ready: false,
+        control: Surface::default(), notice: Surface::default(), notice_since: None,
         orb_tracking: orb_tracking.clone(),
         last_daily_host: None,
     }));
@@ -1965,7 +2280,8 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
             analytics_settings: Mutex::new(if mode == Mode::Daily && !integration { crate::m3_settings::read() } else { Value::Null }),
             integration_targets: integration_targets.clone() })
         .invoke_handler(tauri::generate_handler![gate_snapshot, gate_action, gate_rendered, gate_pin, gate_unpin,
-            gate_navigate, gate_preferences, gate_pin_recent, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
+            gate_navigate, gate_preferences, gate_pin_recent, gate_search_sessions, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
+            gate_control_snapshot, gate_control_action,
             gate_m3_snapshot, gate_m3_action, gate_m3_fixture_ack, release_state, release_action])
         .setup(move |app| {
             let aliases: &[&str] = if mode == Mode::Standalone { &["standalone"] } else { &["A", "B"] };
@@ -2024,19 +2340,49 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
                 let Scope::Owned(hosts) = scope.clone() else { return Err("fixture-hosts-unavailable".into()); };
                 start_fixture(app.handle().clone(), setup_session.clone(), hosts);
             }
-            if integration {
-                start_m3_fixture(app.handle().clone(), setup_session.clone(), integration_targets.clone());
+            if mode == Mode::Daily {
+                let control = create_surface(app.handle(), &folder, "control", "A", mode)?;
+                let notice = create_surface(app.handle(), &folder, "notice", "A", mode)?;
+                if !integration { create_tray(app.handle())?; }
+                let mut session = setup_session.lock().unwrap();
+                session.control = control;
+                session.notice = notice;
+                session.daily_tray_ready = !integration;
             }
-            if mode == Mode::Daily && !integration {
-                create_tray(app.handle())?;
-                setup_session.lock().unwrap().daily_tray_ready = true;
+            if integration {
+                let show = gate_show.clone().ok_or("fixture-control-path-unavailable")?;
+                start_m3_fixture(app.handle().clone(), setup_session.clone(), integration_targets.clone(), show);
             }
             if deadline.is_some() || gate_stop.is_some() {
                 let handle = app.handle().clone();
                 std::thread::spawn(move || {
                     if let Some(path) = gate_stop {
                         let began = Instant::now();
+                        let mut marker = None;
+                        let mut health_seen = None;
                         while deadline.is_none_or(|ms| began.elapsed() < Duration::from_millis(ms)) && !path.is_file() {
+                            if setup_shutdown.load(Ordering::Acquire) { return; }
+                            if let Some(path) = &gate_show {
+                                if path.is_file() && crate::no_reparse(path).is_ok() && std::fs::remove_file(path).is_ok() {
+                                    let ui = handle.clone();
+                                    let _ = handle.run_on_main_thread(move || show_control(&ui));
+                                }
+                            }
+                            if let Some(path) = &collection_path {
+                                if health_seen.is_none_or(|seen: Instant| seen.elapsed() >= Duration::from_millis(500)) {
+                                    health_seen = Some(Instant::now());
+                                    let health = handle.state::<Shared>().services.collection_health();
+                                    let status = match health["state"].as_str() {
+                                        Some("active") => "ready",
+                                        Some("indexing") => "starting",
+                                        Some("paused") => "paused",
+                                        _ => "unavailable",
+                                    };
+                                    if marker != Some(status) && crate::no_reparse(path).is_ok() && std::fs::write(path, status).is_ok() {
+                                        marker = Some(status);
+                                    }
+                                }
+                            }
                             std::thread::sleep(Duration::from_millis(65));
                         }
                     } else if let Some(ms) = deadline {
@@ -2050,6 +2396,10 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
         .build(tauri::generate_context!())?;
     app.run(move |handle, event| {
         if matches!(event, RunEvent::Exit) {
+            shutdown.store(true, Ordering::Release);
+            if let Some(path) = &collection_on_exit {
+                if crate::no_reparse(path).is_ok() { let _ = std::fs::remove_file(path); }
+            }
             let released = watcher.lock().unwrap().take().map_or(true, |mut watch| watch.stop());
             let shared = handle.state::<Shared>();
             let daily_recent_count = if mode == Mode::Daily {
@@ -2065,7 +2415,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
     Ok(())
 }
 
-fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(isize,u32)>) {
+fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(isize,u32)>, show: PathBuf) {
     use windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber;
     std::thread::spawn(move || {
         use std::io::Write;
@@ -2083,7 +2433,7 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
                 .is_some_and(|target| target.hwnd == owned_hwnd && target.pid == owned_pid))
         });
         fixture_result(&session,"m3-owned-window-registered","A",ready);
-        let focused = ready && fixture::activate_owned(owned_hwnd,owned_pid);
+        let focused = ready && until(1100, || fixture::activate_owned(owned_hwnd,owned_pid));
         fixture_result(&session,"m3-owned-host-focused","A",focused);
         note(if focused { "owned host focused" } else { "owned host focus unavailable" });
         if !focused { app.exit(1); return; }
@@ -2141,6 +2491,20 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
             && unsafe { GetClipboardSequenceNumber() } == clipboard_at_start;
         fixture_result(&session,"m3-no-clipboard-write-without-bound-thread","A",clipboard_guard);
 
+        let focus_only = send("companion", "return-host", None, None) && until(1500, || {
+            let state = session.lock().unwrap();
+            let slot = &state.slots["A"];
+            fixture::foreground() == owned_hwnd && slot.dock == Some(DockKind::Companion) && visibility(slot.companion)
+        });
+        fixture_result(&session,"p0-companion-return-keeps-view-open","A",focus_only);
+        let focus_companion = || {
+            let fixture_session = session.clone();
+            app.run_on_main_thread(move || {
+                let companion = fixture_session.lock().unwrap().slots["A"].companion;
+                if visibility(companion) { unsafe { SetForegroundWindow(hwnd(companion.window)); } }
+            }).is_ok() && until(1500, || fixture::foreground() == session.lock().unwrap().slots["A"].companion.window)
+        };
+        let companion_refocused = focus_only && focus_companion();
         let returned_to_compact = send("companion","compact",None,None) && until(2000, || {
             let state = session.lock().unwrap(); let slot = &state.slots["A"];
             slot.dock.is_none() && visibility(slot.panel) && !visibility(slot.companion)
@@ -2154,7 +2518,36 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
         });
         fixture_result(&session,"m3-returns-to-exact-owned-host","A",restored);
         note(if restored { "returned to owned host" } else { "return focus unavailable" });
-        app.exit(if collapsed && expanded && clipboard_guard && returned_to_compact && restored { 0 } else { 1 });
+        let fixture_session = session.clone();
+        let reopened = restored && app.run_on_main_thread(move || {
+            let _ = apply_action(&mut fixture_session.lock().unwrap(), "bar-A", "open-panel", None);
+        }).is_ok() && until(1500, || fixture::foreground() == session.lock().unwrap().slots["A"].panel.window)
+            && send("panel", "companion", None, None) && until(2000, || fixture::foreground() == session.lock().unwrap().slots["A"].companion.window);
+        let closed = reopened && send("companion","close-companion",None,None) && until(1500, || {
+            let state = session.lock().unwrap();
+            let slot = &state.slots["A"];
+            fixture::foreground() == owned_hwnd && slot.dock.is_none() && !visibility(slot.companion)
+        });
+        fixture_result(&session,"p0-companion-closes-only-on-separate-action","A",closed);
+
+        let control_shown = closed && crate::no_reparse(&show).is_ok() && std::fs::write(&show, b"show").is_ok() && until(2200, || {
+            let state = session.lock().unwrap();
+            !show.exists() && visibility(state.control) && fixture::foreground() == state.control.window
+        });
+        fixture_result(&session,"p0-repeat-launch-shows-one-control-window","A",control_shown);
+        let control_settings = control_shown && app.get_webview_window("control-A").is_some_and(|window| window.eval(
+            "window.__TAURI__.core.invoke('gate_control_action',{action:'settings'}).catch(()=>{});"
+        ).is_ok()) && until(3000, || {
+            let state = session.lock().unwrap();
+            let slot = &state.slots["A"];
+            !visibility(state.control) && slot.dock == Some(DockKind::Workspace) && visibility(slot.workspace)
+                && fixture::foreground() == slot.workspace.window && slot.route == "settings"
+        });
+        fixture_result(&session,"p0-control-opens-settings-directly","A",control_settings);
+        let control_returns = control_settings && send("workspace", "return-host", None, None)
+            && until(1500, || fixture::foreground() == owned_hwnd);
+        fixture_result(&session,"p0-control-workbench-returns-to-the-owned-host","A",control_returns);
+        app.exit(if collapsed && expanded && clipboard_guard && companion_refocused && returned_to_compact && restored && closed && control_returns { 0 } else { 1 });
     });
 }
 

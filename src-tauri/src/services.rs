@@ -1,4 +1,4 @@
-use crate::collectors::{parse_reference, unix_millis, unix_seconds, Collector, SessionSnapshot};
+use crate::collectors::{parse_reference, quota_sample_current, unix_millis, unix_seconds, Collector, SessionSnapshot};
 use crate::host::HostTarget;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -8,7 +8,7 @@ use std::os::windows::{io::AsRawHandle, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
-    mpsc::{self, Receiver, SyncSender, TrySendError},
+    mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
@@ -24,20 +24,27 @@ const PROBE_TIMEOUT: Duration = Duration::from_millis(420);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_VIEW_AGE: Duration = Duration::from_millis(700);
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
+const SESSION_PAGE: usize = 30;
 
 pub struct Services {
     shared: Arc<Mutex<ServiceState>>,
-    wake: Option<SyncSender<()>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    worker: Mutex<Option<ServiceWorker>>,
+    resume_source: Option<(Option<PathBuf>, PathBuf)>,
     evidence_mode: bool,
 }
 
+struct ServiceWorker {
+    wake: SyncSender<()>,
+    handle: JoinHandle<()>,
+}
+
+#[derive(Default)]
 struct ServiceState {
     slots: BTreeMap<String, Slot>,
     enabled: bool,
     stopping: bool,
     identity_probes: Vec<Value>,
-    recent: Vec<RecentSession>,
+    history: Arc<Vec<RecentSession>>,
     ledger: Value,
     ledger_seen: Option<Instant>,
     analytics: Value,
@@ -46,9 +53,15 @@ struct ServiceState {
     workbench: BTreeMap<String, (u64, Value)>,
     refresh_requested: bool,
     statistics_epoch: u64,
+    source_open: bool,
+    source_failed: bool,
+    indexed_count: usize,
+    candidate_count: usize,
+    indexing: bool,
+    history_indexing: bool,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct RecentSession {
     id: String,
@@ -78,46 +91,67 @@ impl Services {
         identity_worker: Option<PathBuf>,
         run_root: &Path,
     ) -> Self {
-        let data_root = data_root.and_then(validate_storage_root);
+        Self::new_with_resume(data_root, identity_worker, run_root, false)
+    }
+
+    pub fn new_with_resume(
+        data_root: Option<PathBuf>,
+        identity_worker: Option<PathBuf>,
+        run_root: &Path,
+        allow_resume: bool,
+    ) -> Self {
+        let paused = crate::rollouts_disabled();
+        let data_root = if paused { None } else { data_root.and_then(validate_storage_root) };
         let identity_worker = identity_worker.and_then(|path| local_path(path, true));
         let allowed = allowed_test_ids();
         let enabled = data_root.is_some() && allowed.is_ok();
         let evidence_mode = enabled && allowed.as_ref().is_ok_and(Option::is_some);
-        let shared = Arc::new(Mutex::new(ServiceState {
-            slots: BTreeMap::new(),
-            enabled,
-            stopping: false,
-            identity_probes: Vec::new(),
-            recent: Vec::new(),
-            ledger: Value::Null,
-            ledger_seen: None,
-            analytics: Value::Null,
-            analytics_seen: None,
-            workbench_seen: BTreeMap::new(),
-            workbench: BTreeMap::new(),
-            refresh_requested: false,
-            statistics_epoch: 0,
-        }));
-        if let (Some(root), Ok(allowed)) = (data_root, allowed) {
-            let (wake, received) = mpsc::sync_channel(1);
-            let state = shared.clone();
-            let run_root = run_root.to_path_buf();
-            let worker = thread::spawn(move || {
-                loop_worker(state, received, root, identity_worker, run_root, allowed)
-            });
-            return Self {
-                shared,
-                wake: Some(wake),
-                worker: Mutex::new(Some(worker)),
-                evidence_mode,
-            };
+        let resume_source = (allow_resume && paused && matches!(&allowed, Ok(None)))
+            .then(|| (identity_worker.clone(), run_root.to_path_buf()));
+        let shared = Arc::new(Mutex::new(ServiceState { enabled, ..ServiceState::default() }));
+        let worker = match (data_root, allowed) {
+            (Some(root), Ok(allowed)) => Some(Self::start_worker(shared.clone(), root, identity_worker, run_root.to_path_buf(), allowed)),
+            _ => None,
+        };
+        Self { shared, worker: Mutex::new(worker), resume_source, evidence_mode }
+    }
+
+    fn start_worker(shared: Arc<Mutex<ServiceState>>, root: PathBuf, identity_worker: Option<PathBuf>, run_root: PathBuf, allowed: Option<Vec<String>>) -> ServiceWorker {
+        let (wake, received) = mpsc::sync_channel(1);
+        let handle = thread::spawn(move || loop_worker(shared, received, root, identity_worker, run_root, allowed));
+        ServiceWorker { wake, handle }
+    }
+
+    pub fn resume(&self) -> Result<(), String> {
+        self.resume_from(|| crate::synthetic_rollout_root()
+            .map(|fixture| fixture.or_else(crate::profile_rollout_root))
+            .map_err(|_| "rollout-source-unavailable".into()))
+    }
+
+    fn resume_from(&self, resolve: impl FnOnce() -> Result<Option<PathBuf>, String>) -> Result<(), String> {
+        let mut worker = self.worker.lock().expect("worker handle");
+        if worker.is_some() { return Ok(()); }
+        let (identity, run_root) = self.resume_source.clone().ok_or("collection-resume-unavailable")?;
+        let root = resolve()?.and_then(validate_storage_root).ok_or("rollout-source-unavailable")?;
+        {
+            let mut state = self.shared.lock().expect("service state");
+            if state.stopping { return Err("collection-resume-unavailable".into()); }
+            state.enabled = true;
+            state.indexing = true;
         }
-        Self {
-            shared,
-            wake: None,
-            worker: Mutex::new(None),
-            evidence_mode,
-        }
+        *worker = Some(Self::start_worker(self.shared.clone(), root, identity, run_root, None));
+        Ok(())
+    }
+
+    pub fn collection_health(&self) -> Value {
+        let state = self.shared.lock().expect("service state");
+        let status = if !state.enabled || state.stopping {
+            if self.resume_source.is_some() { "paused" } else { "unavailable" }
+        } else if state.source_failed { "unavailable" }
+        else if !state.source_open || state.indexing { "indexing" }
+        else { "active" };
+        json!({"enabled": state.enabled && !state.stopping, "state": status,
+            "sourceOpen":state.source_open, "indexedCount":state.indexed_count, "candidateCount":state.candidate_count})
     }
 
     pub fn snapshot(&self, target: Option<&HostTarget>, binding_generation: u64) -> Value {
@@ -127,17 +161,29 @@ impl Services {
         let now = Instant::now();
         let mut inner = self.shared.lock().expect("service state");
         if !inner.enabled || inner.stopping {
-            return unknown("read-only-source-disabled", binding_generation);
+            return unknown(if self.resume_source.is_some() || crate::rollouts_disabled() { "read-only-source-disabled" } else { "rollout-source-unavailable" }, binding_generation);
         }
+        let history = inner.history.clone();
+        let indexing = inner.indexing || (!inner.source_open && !inner.source_failed);
+        let source_failed = inner.source_failed;
         let slot = slot_for(&mut inner.slots, host, binding_generation, now);
-        let view = if slot
+        let mut view = if slot
             .updated
             .is_some_and(|at| now.duration_since(at) <= MAX_VIEW_AGE)
         {
             slot.view.clone()
         } else {
-            unknown("identity-verification-pending", binding_generation)
+            unknown(if slot.request.pin.is_some() { "pin-verification-pending" }
+                else if source_failed { "rollout-source-unavailable" }
+                else if indexing { "candidate-coverage-incomplete" }
+                else { "identity-verification-pending" }, binding_generation)
         };
+        if !self.evidence_mode {
+            if let Some(id) = &slot.request.pin {
+                let label = history.iter().find(|item| &item.id == id);
+                view["pinTarget"] = json!({"id": id, "label": label.map(|item| &item.label), "preview": label.and_then(|item| item.preview.as_ref())});
+            }
+        }
         drop(inner);
         self.signal();
         view
@@ -159,7 +205,17 @@ impl Services {
 
     pub fn recent_sessions(&self) -> Value {
         let state = self.shared.lock().expect("service state");
-        json!(state.recent)
+        json!(&state.history[..state.history.len().min(SESSION_PAGE)])
+    }
+
+    pub fn search_sessions(&self, query: &str, offset: usize) -> Value {
+        let (history, indexing) = {
+            let state = self.shared.lock().expect("service state");
+            (state.history.clone(), state.enabled && !state.source_failed && (!state.source_open || state.history_indexing))
+        };
+        let mut result = search_history(&history, query, offset);
+        result["indexing"] = json!(indexing);
+        result
     }
 
     pub fn ledger_snapshot(&self) -> Value {
@@ -208,7 +264,7 @@ impl Services {
             .shared
             .lock()
             .expect("service state")
-            .recent
+            .history
             .iter()
             .any(|session| session.id == canonical);
         if !known {
@@ -279,16 +335,17 @@ impl Services {
     }
 
     fn signal(&self) {
-        if let Some(wake) = &self.wake {
-            let _ = wake.try_send(());
+        if let Some(worker) = self.worker.lock().expect("worker handle").as_ref() {
+            let _ = worker.wake.try_send(());
         }
     }
 
     pub fn shutdown(&self) {
         self.shared.lock().expect("service state").stopping = true;
-        self.signal();
-        if let Some(thread) = self.worker.lock().expect("worker handle").take() {
-            let _ = thread.join();
+        let worker = self.worker.lock().expect("worker handle").take();
+        if let Some(worker) = worker {
+            let _ = worker.wake.try_send(());
+            let _ = worker.handle.join();
         }
     }
 
@@ -388,7 +445,6 @@ fn local_path(path: PathBuf, file: bool) -> Option<PathBuf> {
 }
 
 fn validate_storage_root(path: PathBuf) -> Option<PathBuf> {
-    if crate::rollouts_disabled() { return None }
     if let Some(fixture) = crate::synthetic_rollout_root().ok()? {
         return path.as_os_str().eq_ignore_ascii_case(fixture.as_os_str()).then_some(fixture);
     }
@@ -425,6 +481,20 @@ struct IdentityWorker {
     read: Option<JoinHandle<()>>,
     write: Option<JoinHandle<()>>,
     indexed: Option<(u64, bool, BTreeMap<String, u64>)>,
+}
+
+enum IdentityFailure {
+    Timeout,
+    Unavailable,
+}
+
+impl IdentityFailure {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Timeout => "identity-probe-timeout",
+            Self::Unavailable => "identity-worker-unavailable",
+        }
+    }
 }
 
 struct Job(HANDLE);
@@ -520,16 +590,18 @@ impl IdentityWorker {
         })
     }
 
-    fn request(&mut self, data: Value, timeout: Duration) -> Option<Value> {
-        let mut line = serde_json::to_vec(&data).ok()?;
+    fn request(&mut self, data: Value, timeout: Duration) -> Result<Value, IdentityFailure> {
+        let mut line = serde_json::to_vec(&data).map_err(|_| IdentityFailure::Unavailable)?;
         if line.len() > MAX_PAYLOAD {
-            return None;
+            return Err(IdentityFailure::Unavailable);
         }
         line.push(b'\n');
-        match self.requests.as_ref()?.try_send(line) {
-            Ok(()) => self.replies.recv_timeout(timeout).ok(),
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => None,
-        }
+        self.requests.as_ref().ok_or(IdentityFailure::Unavailable)?
+            .try_send(line).map_err(|_| IdentityFailure::Unavailable)?;
+        self.replies.recv_timeout(timeout).map_err(|error| match error {
+            RecvTimeoutError::Timeout => IdentityFailure::Timeout,
+            RecvTimeoutError::Disconnected => IdentityFailure::Unavailable,
+        })
     }
 }
 
@@ -563,28 +635,19 @@ fn view(
     let quota_started = Instant::now();
     let quota = collector.latest_account_quota(session);
     let quota_ms = quota_started.elapsed().as_secs_f64() * 1000.0;
-    let sampled = quota.quota_sampled_at.as_deref().and_then(unix_seconds);
-    let fresh = sampled.is_some_and(|seconds| seconds <= now && now.saturating_sub(seconds) <= 900);
-    let quota_state = if quota.quota.is_empty() {
-        "unknown"
-    } else if fresh
-        && quota
-            .quota
-            .iter()
-            .any(|item| item.resets_at.is_some_and(|at| at > now))
-    {
-        "observed"
-    } else {
-        "stale"
-    };
     let mut windows = quota.quota.clone();
+    let mut available = false;
     for item in &mut windows {
-        if !fresh || item.resets_at.is_none_or(|at| at <= now) {
+        let sampled = item.sampled_at.as_deref().or(quota.quota_sampled_at.as_deref());
+        let fresh = item.used_percent.is_some() && quota_sample_current(sampled, item.resets_at, now);
+        if !fresh {
             item.pace_delta_percent = None;
             item.estimated_exhaustion_at = None;
             item.projected_remaining_tokens = None;
         }
+        available |= fresh;
     }
+    let quota_state = if available { "observed" } else if windows.is_empty() { "unknown" } else { "stale" };
     json!({
         "status": if pinned { "pinned" } else { "bound" },
         "matchKind": kind,
@@ -615,7 +678,7 @@ fn view(
     })
 }
 
-fn recent_sessions(collector: &Collector) -> Vec<RecentSession> {
+fn session_history(collector: &Collector) -> Vec<RecentSession> {
     let mut sessions: Vec<_> = collector
         .sessions()
         .filter(|snapshot| snapshot.activity.sampled_at.is_some())
@@ -634,23 +697,25 @@ fn recent_sessions(collector: &Collector) -> Vec<RecentSession> {
     });
     sessions
         .into_iter()
-        .take(30)
         .map(|snapshot| {
-            let project = snapshot
-                .activity
-                .cwd
-                .as_deref()
-                .and_then(|directory| Path::new(directory).file_name())
-                .and_then(|name| name.to_str())
-                .map(|name| name.chars().take(34).collect::<String>());
             RecentSession {
                 id: snapshot.thread_id.clone(),
-                label: project.unwrap_or_else(|| snapshot.thread_id[..8].to_owned()),
+                label: snapshot.project_label().unwrap_or_else(|| snapshot.thread_id[..8].to_owned()),
                 preview: snapshot.recent_preview.clone(),
                 sampled_at: snapshot.activity.sampled_at.clone(),
             }
         })
         .collect()
+}
+
+fn search_history(history: &[RecentSession], query: &str, offset: usize) -> Value {
+    let query = query.trim().chars().take(120).collect::<String>().to_lowercase();
+    let mut items = history.iter().filter(|item| query.is_empty() || item.label.to_lowercase().contains(&query)
+        || item.preview.as_deref().is_some_and(|preview| preview.to_lowercase().contains(&query))
+        || item.id.starts_with(&query)).skip(offset).take(SESSION_PAGE + 1).collect::<Vec<_>>();
+    let has_more = items.len() > SESSION_PAGE;
+    items.truncate(SESSION_PAGE);
+    json!({"items":items,"hasMore":has_more,"nextOffset":has_more.then(|| offset.saturating_add(SESSION_PAGE))})
 }
 
 fn publish(state: &Mutex<ServiceState>, request: &Request, value: Value) {
@@ -682,7 +747,7 @@ fn send_catalog(
             "activeScope": active_scope,
         }),
         INDEX_TIMEOUT,
-    )?;
+    ).ok()?;
     (response.get("status").and_then(Value::as_str) == Some("indexed")
         && response.get("indexGeneration").and_then(Value::as_u64) == Some(generation))
     .then_some(())
@@ -780,7 +845,7 @@ fn update_live_index(worker: &mut IdentityWorker, collector: &Collector) -> Opti
     worker.indexed = Some((generation, acknowledged, indexed));
     Some((generation, coverage))
 }
-fn probe(worker: &mut IdentityWorker, request: &Request, index_generation: u64) -> Option<Value> {
+fn probe(worker: &mut IdentityWorker, request: &Request, index_generation: u64) -> Result<Value, IdentityFailure> {
     let host = &request.host;
     let hwnd = format!("0x{:X}", host.hwnd);
     let started = host.process_start_file_time.to_string();
@@ -799,9 +864,9 @@ fn probe(worker: &mut IdentityWorker, request: &Request, index_generation: u64) 
             != Some(request.binding_generation)
         || response.get("indexGeneration").and_then(Value::as_u64) != Some(index_generation)
     {
-        return None;
+        return Err(IdentityFailure::Unavailable);
     }
-    Some(response)
+    Ok(response)
 }
 
 fn record_probe(
@@ -875,6 +940,7 @@ fn loop_worker(
             collector = open();
         }
         let Some(collector) = &mut collector else {
+            state.lock().expect("service state").source_failed = true;
             for request in requests {
                 publish(
                     &state,
@@ -888,6 +954,7 @@ fn loop_worker(
             collector.rescan_next_refresh();
         }
         if collector.refresh().is_err() {
+            state.lock().expect("service state").source_failed = true;
             for request in requests {
                 publish(
                     &state,
@@ -902,16 +969,25 @@ fn loop_worker(
             }
             continue;
         }
+        {
+            let mut current = state.lock().expect("service state");
+            current.source_open = true;
+            current.source_failed = false;
+            current.indexing = collector.active_seeding_pending();
+            current.history_indexing = collector.history_indexing();
+            current.indexed_count = collector.diagnostics().indexed_sessions;
+            current.candidate_count = collector.candidate_count();
+        }
         let revision = collector.catalog_revision();
         let missing_ledger = {
             let current = state.lock().expect("service state");
             current.ledger.is_null() && current.ledger_seen.is_some_and(|seen| seen.elapsed() < Duration::from_secs(3))
         };
         if catalog_revision != Some(revision) || missing_ledger {
-            let recent = recent_sessions(collector);
+            let history = Arc::new(session_history(collector));
             let ledger = collector.ledger_snapshot();
             let mut current = state.lock().expect("service state");
-            current.recent = recent;
+            current.history = history;
             if current.statistics_epoch == statistics_epoch { current.ledger = ledger; }
             catalog_revision = Some(revision);
         }
@@ -989,25 +1065,27 @@ fn loop_worker(
                             allowed.as_deref(),
                         )
                     })
-                    .unwrap_or_else(|| unknown("fixed-record-unavailable", generation))
+                    .unwrap_or_else(|| unknown(if collector.history_indexing() { "pin-verification-pending" } else { "fixed-record-unavailable" }, generation))
             } else if !automatic_index {
                 unknown("fingerprint-index-unavailable", generation)
             } else if indexed.is_some_and(|(_, ready)| !ready) {
                 unknown("candidate-coverage-incomplete", generation)
+            } else if worker.is_none() {
+                unknown("identity-worker-unavailable", generation)
             } else {
                 let reply = if let (Some(worker), Some((index, true))) = (worker.as_mut(), indexed) {
                     let began = Instant::now();
                     let reply = probe(worker, &request, index);
                     sample_ms = Some(began.elapsed().as_millis() as u64);
                     if allowed.is_some() {
-                        record_probe(&state, &request, began, reply.as_ref());
+                        record_probe(&state, &request, began, reply.as_ref().ok());
                     }
                     reply
                 } else {
-                    None
+                    Err(IdentityFailure::Unavailable)
                 };
                 match reply {
-                    Some(reply) if reply["status"] == "bound" => {
+                    Ok(reply) if reply["status"] == "bound" => {
                         let match_kind = match reply["matchKind"].as_str() {
                             Some("segments") => "segments",
                             Some("exact") => "exact",
@@ -1030,7 +1108,7 @@ fn loop_worker(
                             })
                             .unwrap_or_else(|| unknown("matched-record-unavailable", generation))
                     }
-                    Some(reply) => {
+                    Ok(reply) => {
                         let reason = reply["reason"]
                             .as_str()
                             .filter(|reason| {
@@ -1041,15 +1119,17 @@ fn loop_worker(
                                         .all(|byte| byte == b'-' || byte.is_ascii_lowercase())
                             })
                             .unwrap_or("identity-unconfirmed");
-                        unknown(reason, generation)
+                        let mut view = unknown(reason, generation);
+                        if reason == "ambiguous" { view["candidateCount"] = reply["candidateCount"].clone(); }
+                        view
                     }
-                    None => {
+                    Err(error) => {
                         if worker.take().is_some() {
                             if !live {
                                 collector.replay_fingerprints();
                             }
                         }
-                        unknown("identity-worker-unavailable-or-timeout", generation)
+                        unknown(error.reason(), generation)
                     }
                 }
             };
@@ -1074,21 +1154,7 @@ mod tests {
 
     #[test]
     fn previous_generation_cannot_publish() {
-        let state = Mutex::new(ServiceState {
-            slots: BTreeMap::new(),
-            enabled: true,
-            stopping: false,
-            identity_probes: Vec::new(),
-            recent: Vec::new(),
-            ledger: Value::Null,
-            ledger_seen: None,
-            analytics: Value::Null,
-            analytics_seen: None,
-            workbench_seen: BTreeMap::new(),
-            workbench: BTreeMap::new(),
-            refresh_requested: false,
-            statistics_epoch: 0,
-        });
+        let state = Mutex::new(ServiceState { enabled: true, ..ServiceState::default() });
         let target = target();
         let prior = slot_for(&mut state.lock().unwrap().slots, &target, 1, Instant::now())
             .request
@@ -1106,7 +1172,7 @@ mod tests {
             let mut state = service.shared.lock().unwrap();
             let slot = slot_for(&mut state.slots,&target,1,Instant::now());
             slot.request.pin = Some("fixture".into());
-            state.recent.push(RecentSession { id:"fixture".into(),label:"fixture".into(),preview:None,sampled_at:None });
+            Arc::make_mut(&mut state.history).push(RecentSession { id:"fixture".into(),label:"fixture".into(),preview:None,sampled_at:None });
             state.ledger = json!({"tokens":15});
             state.analytics = json!({"days":[1,2]});
             state.workbench.insert("fixture".into(),(4,json!({"samples":12})));
@@ -1119,7 +1185,54 @@ mod tests {
         assert_eq!(service.cache_status()["bytes"],0);
         let state = service.shared.lock().unwrap();
         assert_eq!(state.slots["A"].request.pin.as_deref(),Some("fixture"));
-        assert_eq!(state.recent[0].id,"fixture");
+        assert_eq!(state.history[0].id,"fixture");
+    }
+
+    #[test]
+    fn search_finds_entries_outside_recent_index_and_pages_without_leaking_the_list() {
+        let service = Services::new(None, None, crate::runtime_root());
+        let history = (0..72).map(|index| RecentSession {
+            id: format!("11111111-1111-4111-8111-{index:012}"),
+            label: "同名项目".into(),
+            preview: (index == 65).then(|| "older fixture request".into()),
+            sampled_at: None,
+        }).collect::<Vec<_>>();
+        service.shared.lock().unwrap().history = Arc::new(history);
+        let recent = service.recent_sessions();
+        assert_eq!(recent.as_array().unwrap().len(), 30);
+        let found = service.search_sessions("Older Fixture", 0);
+        assert_eq!(found["items"].as_array().unwrap().len(), 1);
+        assert_eq!(found["items"][0]["id"], "11111111-1111-4111-8111-000000000065");
+        assert_eq!(service.search_sessions("", 30)["nextOffset"], 60);
+        assert_eq!(service.search_sessions("", 60)["items"].as_array().unwrap().len(), 12);
+    }
+
+    #[test]
+    fn explicit_resume_opens_only_the_authorized_source_after_pause() {
+        let runtime = crate::runtime_root();
+        let folder = runtime.join(format!("fixture-resume-{}-{}", std::process::id(), unix_millis()));
+        crate::no_reparse(&folder).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        let service = Services {
+            shared: Arc::new(Mutex::new(ServiceState::default())),
+            worker: Mutex::new(None),
+            resume_source: Some((None, runtime.to_owned())),
+            evidence_mode: false,
+        };
+        assert_eq!(service.collection_health()["state"], "paused");
+        assert!(service.resume_from(|| Ok(Some(folder.clone()))).is_ok());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while service.collection_health()["sourceOpen"] != true && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let health = service.collection_health();
+        service.shutdown();
+        assert_eq!(folder.parent(), Some(runtime));
+        std::fs::remove_dir(folder).unwrap();
+        assert_eq!(health["enabled"], true);
+        assert_eq!(health["sourceOpen"], true);
+        let restricted = Services::new(None, None, runtime);
+        assert_eq!(restricted.resume_from(|| panic!("a restricted process cannot resolve a source")), Err("collection-resume-unavailable".into()));
     }
 
     #[test]

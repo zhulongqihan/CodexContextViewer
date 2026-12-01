@@ -209,7 +209,12 @@ function Start-Viewer([string]$Root, [string]$Id, [string]$Mode) {
     if ($Mode -cnotmatch '^(Daily|Standalone)$') { throw 'Invalid Viewer start mode.' }
     $existing = Get-ViewerRun $Root
     if ($existing) {
-        if ($existing.id -ceq $Id -and (Test-Path -LiteralPath (Get-ViewerChild $existing.run 'webview-ready.tmp') -PathType Leaf)) { return }
+        if ($existing.id -ceq $Id -and (Test-Path -LiteralPath (Get-ViewerChild $existing.run 'webview-ready.tmp') -PathType Leaf)) {
+            if ($existing.mode -ceq 'Daily' -and $Mode -ceq 'Daily') {
+                [IO.File]::WriteAllText((Get-ViewerChild $existing.run 'gate-show.tmp'), 'show')
+            }
+            return
+        }
         throw 'A Viewer instance is already running.'
     }
     $version = Get-ViewerVersion $Root $Id -VerifyFiles

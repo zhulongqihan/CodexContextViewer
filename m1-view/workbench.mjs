@@ -1,4 +1,6 @@
 import { icon } from "./surfaces.mjs";
+import { connectionStatus } from "./connection.mjs";
+import { quotaWindow } from "./quotas.mjs";
 import { tr } from "./workbench-labels.mjs";
 import { builtins, builtinLayout, moveItem, normalizeLayout, selectLayout, withPreset } from "./workbench-layout.mjs";
 import { escape, eventDrawer, formatters, historyDrawer, renderCard } from "./workbench-cards.mjs";
@@ -24,6 +26,7 @@ let draft = null;
 let prompt = null;
 let reveal = null;
 let banner = "";
+let companionBlocked = false;
 let dragId = "";
 let pending = false;
 let requestAgain = false;
@@ -67,10 +70,9 @@ function actionButton(action,label,options={}) {
   return `<button type="${type}" class="${klass}" data-action="${action}"${value == null ? "" : ` data-value="${escape(value)}"`}${target == null ? "" : ` data-target="${escape(target)}"`}${disabled ? " disabled" : ""}${aria ? ` aria-label="${escape(aria)}"` : ""}${state == null ? "" : ` aria-pressed="${state}"`}>${visual ? icon(visual) : ""}<span>${escape(t(label))}</span></button>`;
 }
 function scopeMarkup() {
-  const type = scope().status ?? identity().status;
-  const status = type === "pinned" || identity().status === "pinned" ? "pinned" : realScope() ? "live" : loading ? "loading" : "unknown";
-  const alias = typeof scope().alias === "string" && /^[A-Z]{1,2}$/.test(scope().alias) ? scope().alias : "";
-  return `<button type="button" class="wb-scope wb-scope-action" data-action="connection" aria-label="${r('status')} · ${escape(t(status))}"><span class="wb-scope-dot ${status}"></span><span><strong>${escape(t(status))}</strong>${alias ? `<small>${escape(t("host"))} ${escape(alias)}${scope().paneScope === "unknown" ? " · " + escape(t("paneUnknown")) : ""}</small>` : ""}</span></button>`;
+  const status = connectionStatus(snapshot, locale());
+  const dot = status.key === "bound" ? "live" : status.key;
+  return `<button type="button" class="wb-scope wb-scope-action" data-action="connection" aria-label="${r('status')} · ${escape(status.label)}"><span class="wb-scope-dot ${dot}"></span><span><strong>${escape(status.label)}</strong></span></button>`;
 }
 function navigation() {
   return `<nav class="wb-nav" aria-label="${escape(t("context"))}">${routeIds.map(id => `<button type="button" data-action="navigate" data-value="${id}" ${route === id ? 'aria-current="page"' : ""}>${icon(iconNames[id])}<span>${escape(t(id))}</span></button>`).join("")}</nav>`;
@@ -79,11 +81,13 @@ function header() {
   const companion = mode() === "companion";
   const version = snapshot.viewerVersion;
   const brand = `<div class="wb-brand">${icon("context")}<span>Context Viewer</span>${version ? `<button type="button" class="m4-version" data-action="about" aria-label="${r('version')} ${escape(version)}">${escape(version)}</button>` : ''}</div>`;
-  if (snapshot.expanded === false) return `<header class="wb-chrome">${brand}${actionButton("expand","expand")}</header>`;
+  if (companion && snapshot.companionNeedsSpace) return `<header class="wb-chrome wb-companion-summary"><strong>${escape(t("companionShort"))}</strong><div class="wb-actions">${actionButton("workspace","workspace")}${actionButton("close-companion","closeCompanion",{klass:"wb-icon-only",icon:"close",aria:t("closeCompanion")})}</div></header>`;
+  if (snapshot.expanded === false) return `<header class="wb-chrome">${brand}<div class="wb-actions">${actionButton("expand","expand")}${companion ? actionButton("close-companion","closeCompanion",{icon:"close"}) : ""}</div></header>`;
   return `<header class="wb-chrome">${brand}<div class="wb-actions">
     ${actionButton("return-host","returnHost")}
     ${actionButton("compact","compactView",{klass:"wb-dock-control",aria:t("compactView")})}
     ${actionButton(companion ? "workspace" : "companion",companion ? "workspace" : "companion",{klass:"wb-dock-control",aria:t(companion ? "workspace" : "companion")})}
+    ${companion ? actionButton("close-companion","closeCompanion",{klass:"wb-icon-only",icon:"close",aria:t("closeCompanion")}) : ""}
     <details class="wb-menu"><summary>${icon("more")}<span>${escape(t("more"))}</span></summary><div class="wb-menu-pop">
       ${actionButton("collapse","collapse")}
       ${actionButton("toggle-summary",snapshot.summaryPinned ? "unpinSummary" : "pinSummary",{icon:"pin",state:Boolean(snapshot.summaryPinned),disabled:!realScope() && !snapshot.summaryPinned})}
@@ -99,7 +103,10 @@ function title() {
   </div></div>`;
 }
 function tiles() {
-  if (!realScope()) return `<section class="wb-missing"><h2>${escape(t(loading ? "loading" : "noIdentity"))}</h2><p>${escape(t("noIdentityHelp"))}</p></section>`;
+  if (!realScope()) {
+    const status = connectionStatus(snapshot, locale());
+    return `<section class="wb-missing"><h2>${escape(loading ? t("loading") : status.label)}</h2>${status.action ? `<button type="button" class="wb-primary" data-action="recover-${status.action}">${escape(status.actionLabel)}</button>` : ""}</section>`;
+  }
   const f = formatters(locale());
   const content = layout.order.filter(item => item.visible).map(item => `<article class="wb-card wb-span-${item.span}" data-module="${item.id}" id="wb-module-${item.id}" tabindex="-1">
     <header><h2>${escape(t(item.id))}</h2>${["overview","trend"].includes(item.id) ? actionButton("history","history",{klass:"wb-icon-only",aria:t("history")}) : item.id === "technical" ? actionButton("refresh","refresh",{klass:"wb-icon-only",aria:t("refresh")}) : ""}</header>
@@ -166,7 +173,10 @@ function draw(force=false) {
   setTheme();
   const data = dedicated.has(route) ? snapshot.analytics : [identity(),snapshot.diagnostics];
   const settingsOptions = {locale:locale(),preferences:snapshot.preferences,snapshot,docks:[['floating','compact'],[mode()==='companion'?'workspace':'companion',mode()==='companion'?'workspace':'companion'],['browser','open-browser']]};
-  const stamp = JSON.stringify([mode(),route,nativeRoute,scope(),snapshot.expanded,snapshot.summaryPinned,locale(),loading,realScope(),data,snapshot.analyticsSettings,snapshot.viewerVersion,snapshot.preferences,view,layout,draft,banner,prompt]);
+  const now = Date.now();
+  const quotaStates = route === "quota" ? (data?.quotaAccounts ?? []).map(account =>
+    (account.windows ?? []).map(window => quotaWindow(window,account.sampledAt,now).state)) : null;
+  const stamp = JSON.stringify([mode(),route,nativeRoute,scope(),snapshot.expanded,snapshot.companionNeedsSpace,snapshot.summaryPinned,quotaStates,locale(),loading,realScope(),connectionStatus(snapshot,locale()).key,data,snapshot.analyticsSettings,snapshot.viewerVersion,snapshot.preferences,view,layout,draft,banner,companionBlocked,prompt]);
   if (!force && signature === stamp) { if(route==='settings') releaseSettings.update(settingsOptions); return; }
   signature = stamp;
   const position = app.querySelector(".wb-scroll")?.scrollTop ?? view.scroll?.[route] ?? 0;
@@ -180,7 +190,7 @@ function draw(force=false) {
   const collapsed = snapshot.expanded === false;
   app.className = "wb-root wb-" + mode() + (collapsed ? " wb-collapsed" : "");
   app.innerHTML = `${header()}<div class="wb-body" ${collapsed ? "hidden" : ""}><aside class="wb-sidebar">${navigation()}</aside>
-    <main class="wb-scroll"><div class="wb-content">${title()}<div class="wb-content-body">${dedicated.has(route) ? `${detailHandoff()}<div class="wb-analytics-mount"></div>` : route === 'settings' ? '<div class="wb-settings-mount"></div>' : tiles()}</div></div></main>
+    <main class="wb-scroll"><div class="wb-content">${title()}${companionBlocked ? `<div class="wb-reveal" role="status"><span>${escape(t("companionFull"))}</span>${mode() === "companion" ? actionButton("workspace","workspace") : actionButton("dismiss-companion","close")}</div>` : ""}<div class="wb-content-body">${dedicated.has(route) ? `${detailHandoff()}<div class="wb-analytics-mount"></div>` : route === 'settings' ? '<div class="wb-settings-mount"></div>' : tiles()}</div></div></main>
     </div>${collapsed ? "" : `${drawer()}${renderPrompt()}`}<div class="wb-toast" role="status" ${banner ? "" : "hidden"}>${escape(banner)}</div>`;
   const menu = app.querySelector(".wb-menu");
   if (menuOpen && !force && menu) menu.open = true;
@@ -337,14 +347,29 @@ app.addEventListener("click", async event => {
       break;
     }
     case "jump": jump(value,target); break;
-    case "copy-link": case "open-browser": case "toggle-summary": case "return-host": case "workspace": case "companion": case "compact": case "collapse": case "expand": case "refresh": {
+    case "dismiss-companion": companionBlocked=false; draw(); break;
+    case "recover-choose": {
+      try { await invokeAction("compact",{route:"context",state:{...transferable(),clickSource:"choose-chat"}}); }
+      catch { inform("unavailable"); }
+      break;
+    }
+    case "recover-resume": case "recover-retry": {
+      try { await invokeAction(action === "recover-resume" ? "resume-collection" : "refresh"); await poll(); }
+      catch { inform("unavailable"); }
+      break;
+    }
+    case "copy-link": case "open-browser": case "toggle-summary": case "return-host": case "close-companion": case "workspace": case "companion": case "compact": case "collapse": case "expand": case "refresh": {
       try {
         if (action === "copy-link" && !realScope()) return;
         if (action === "collapse") view.scroll = activeScroll();
         await invokeAction(action,{route:nativeRoute,state:transferable()});
+        if (companionBlocked) { companionBlocked=false; draw(); }
         if (action === "copy-link") inform("copied");
         if (["expand","collapse","toggle-summary","refresh"].includes(action)) await poll();
-      } catch { inform("unavailable"); }
+      } catch (error) {
+        if (String(error?.message ?? error).includes("companion-space-unavailable")) { companionBlocked=true; draw(); }
+        else inform("unavailable");
+      }
       break;
     }
   }

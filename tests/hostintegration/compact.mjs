@@ -12,6 +12,7 @@ const { chromium } = require(playwright);
 const allowed = new Map([
   ['daily.html','text/html; charset=utf-8'], ['daily.mjs','text/javascript'], ['daily.css','text/css'],
   ['panel.mjs','text/javascript'], ['panel.css','text/css'], ['surfaces.mjs','text/javascript'], ['surfaces.css','text/css'],
+  ['quotas.mjs','text/javascript'], ['connection.mjs','text/javascript'],
   ['m4-settings.mjs','text/javascript'], ['m4-labels.mjs','text/javascript'], ['m4-settings.css','text/css'],
 ]);
 const view = new URL('../../m1-view/',import.meta.url);
@@ -27,8 +28,9 @@ const now = Date.now();
 const startedAt = new Date(now - 12_000).toISOString();
 const checks = [];
 const check = (name, condition) => { assert.ok(condition, name); checks.push(name); };
-check('active orb displays current elapsed time', orbRunModel({identity:{status:'bound',activity:{inflight:[{phase:'running',startedAt}]}}}, 'en', now)?.value === '12s');
-check('streaming rate requires a reported same-turn observation', orbRunModel({identity:{status:'bound',activity:{speed:{tokensPerSecond:25},inflight:[{phase:'streaming',startedAt,tokensPerSecond:42}]}}}, 'en', now)?.value === '42');
+const runtime = orbRunModel({identity:{status:'bound',activity:{inflight:[{phase:'running',startedAt}]}}}, 'en', now);
+check('active orb describes elapsed time without replacing its context reading', runtime?.detail.endsWith('12s') && !('value' in runtime));
+check('streaming rate requires a reported same-turn observation', orbRunModel({identity:{status:'bound',activity:{speed:{tokensPerSecond:25},inflight:[{phase:'streaming',startedAt,tokensPerSecond:42}]}}}, 'en', now)?.detail.endsWith('42 tok/s'));
 check('unbound and expired dynamic observations disappear', orbRunModel({identity:{status:'unknown',activity:{inflight:[{startedAt}]}}},'en',now) === null
   && orbRunModel({identity:{status:'bound',activity:{inflight:[{startedAt}]}}},'en',now + 1_220_000) === null);
 
@@ -44,24 +46,32 @@ try {
       bindingGeneration:1,status:'bound',usage:{contextTokens:400,contextWindow:1000,totalTokens:700,cachedInputTokens:300},activity:{requestCount:3,inflight:[{startedAt}]},quota:{windows:[]}},preferences:{locale:'zh-CN',theme:'light'},recent:[]};
     window.calls = [];
     window.makeUnbound = () => { state.identity.status = 'unknown'; state.scope.bound = false; };
+    window.reduceSpace = () => { state.companionNeedsSpace = true; };
     window.CCV_PREVIEW = {invoke:async(name,args)=>{
       if (name === 'gate_snapshot') return structuredClone(state);
       if (name === 'gate_navigate') { state.route=args.route; return; }
       if (name === 'gate_m3_action') {
         window.calls.push(args);
+        if (args.action === 'companion' && state.companionNeedsSpace) throw new Error('companion-space-unavailable');
         if (args.action === 'toggle-summary') state.summaryPinned = !state.summaryPinned;
         return {ok:true};
       }
     }};
   },{startedAt});
   await page.goto(`${origin}/daily.html`);
-  await page.getByText('宿主窗口 A · 窗格范围未知').waitFor();
+  await page.locator('.m2-state.live').waitFor();
   check('compact remains a single card without an aside',await page.locator('aside').count() === 0);
+  const openMore = async () => {
+    const menu = page.locator('[data-action="toggle-more"]');
+    if (await menu.getAttribute('aria-expanded') === 'false') await menu.click();
+  };
+  await openMore();
   await page.getByRole('button',{name:'固定摘要',exact:true}).click();
   await page.locator('.m2-pinned-summary').waitFor();
   check('summary consumes the active request/context', (await page.locator('.m2-pinned-summary').textContent()).includes('进行中'));
   await page.getByRole('button',{name:'打开右侧伴生视图'}).click();
-  await page.getByRole('button',{name:'打开独立全页',exact:true}).click();
+  await page.getByRole('button',{name:'打开工作台',exact:true}).click();
+  await openMore();
   await page.getByRole('button',{name:'回合详情'}).click();
   check('visible workspace, companion and exact turn route reuse compact handoff', await page.evaluate(() => window.calls.some(x=>x.action==='companion'&&x.route==='context') && window.calls.some(x=>x.action==='workspace'&&x.route==='context') && window.calls.some(x=>x.action==='workspace'&&x.route==='turns')));
   check('surface switching has no implicit clipboard IPC', await page.evaluate(()=>!window.calls.some(x=>x.action==='copy-link')));
@@ -70,6 +80,12 @@ try {
   await page.evaluate(()=>window.makeUnbound());
   await page.waitForFunction(()=>document.querySelector('[data-dock="copy-link"]')?.disabled);
   check('unbound session copy is disabled',await page.getByRole('button',{name:'复制会话链接'}).isDisabled());
+  await page.evaluate(()=>window.reduceSpace());
+  await page.getByRole('button',{name:'打开右侧伴生视图'}).click();
+  const fallback = page.locator('[data-key="companion-feedback"]');
+  await fallback.getByText('旁边放不下，可打开独立全页。').waitFor();
+  await fallback.getByRole('button',{name:'打开工作台'}).click();
+  check('companion overflow gives a one-click workspace fallback', await page.evaluate(()=>window.calls.filter(x=>x.action==='workspace'&&x.route==='context').length === 2));
   await page.getByRole('button',{name:'设置',exact:true}).click();
   await page.getByText('路线 B 使用 Viewer 自有视图。宿主内置浏览器标签不适用。').waitFor();
   await page.getByRole('button',{name:'在浏览器打开看板'}).click();

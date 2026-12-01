@@ -18,6 +18,10 @@ html, body { background: var(--surface); }
   padding: 0 clamp(12px, 2vw, 26px); border-bottom: 1px solid var(--line); background: var(--surface);
 }
 .wb-collapsed { --chrome-height: 44px; }
+.wb-companion-summary { gap: 6px; padding-inline: 8px; border-bottom: none; }
+.wb-companion-summary strong { font-size: 11px; white-space: nowrap; }
+.wb-companion-summary .wb-actions { flex-wrap: nowrap; gap: 4px; }
+.wb-companion-summary button[data-action="workspace"] { gap: 4px; white-space: nowrap; }
 .wb-brand, .wb-root button[data-action]:not(.wb-pill), .wb-menu summary { display: inline-flex; align-items: center; gap: 7px; }
 .wb-brand { font-weight: 650; white-space: nowrap; }
 .wb-brand svg { width: 19px; height: 19px; color: var(--accent); }
@@ -67,6 +71,7 @@ html, body { background: var(--surface); }
 .wb-empty { font-size: 12px; }
 .wb-hint { font-size: 11px; }
 .wb-missing { max-width: 65ch; padding: 20px; border: 1px solid var(--line); border-radius: 10px; }
+.wb-missing button { margin-top: 12px; }
 .wb-missing p { color: var(--muted); line-height: 1.6; }
 .wb-overview-summary { display: grid; grid-template-columns: 1.1fr 1fr; align-items: center; gap: 20px; }
 .wb-headline-metric { display: grid; grid-template-columns: auto minmax(0,1fr); align-items: baseline; gap: 3px 6px; color: var(--muted); }

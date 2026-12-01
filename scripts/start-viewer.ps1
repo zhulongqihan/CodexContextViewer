@@ -50,6 +50,16 @@ function Read-Instance {
     $null
 }
 
+function Read-CollectionState($Instance) {
+    $marker = Join-Path $Instance.run 'viewer-collection-state.tmp'
+    Assert-ViewerDevPath $marker
+    try {
+        if (!(Test-Path -LiteralPath $marker -PathType Leaf)) { return }
+        $value = [IO.File]::ReadAllText($marker).Trim()
+        if ($value -cmatch '^(starting|ready|paused|unavailable)$') { $value }
+    } catch [IO.IOException] { }
+}
+
 function Release-Instance($Instance) {
     $marker = Join-Path $Instance.run 'gate-stop.tmp'
     Assert-ViewerDevPath $marker
@@ -107,8 +117,10 @@ try {
     try { $held = $mutex.WaitOne(1500) } catch [Threading.AbandonedMutexException] { $held = $true }
     if (!$held) { throw '另一个 Viewer 启动或退出操作正在进行。' }
     $session = Read-Instance
+    $collection = if ($session) { Read-CollectionState $session }
+    if ($collection) { $session.rolloutsDisabled = ($collection -ceq 'paused') }
     if ($Status) {
-        if ($session) { [pscustomobject]@{ running=$true; pid=$session.process.Id; ready=(Test-Path -LiteralPath (Join-Path $session.run 'webview-ready.tmp')); run=$session.run; executable=$session.executable; rolloutsDisabled=$session.rolloutsDisabled } }
+        if ($session) { [pscustomobject]@{ running=$true; pid=$session.process.Id; ready=(Test-Path -LiteralPath (Join-Path $session.run 'webview-ready.tmp')); run=$session.run; executable=$session.executable; rolloutsDisabled=$session.rolloutsDisabled; collectionState=$collection } }
         else { [pscustomobject]@{ running=$false } }
         return
     }
@@ -120,6 +132,9 @@ try {
     if ($session -and !$Restart) {
         if ($Build) { throw '请先退出正在运行的 Viewer，再重新构建。' }
         if ($disableRollouts -and !$session.rolloutsDisabled) { throw '运行中的 Viewer 未关闭 rollout 读取。请使用 -Restart -MetadataOnly。' }
+        $show = Join-Path $session.run 'gate-show.tmp'
+        Assert-ViewerDevPath $show
+        [IO.File]::WriteAllText($show, 'show')
         [pscustomobject]@{ running=$true; existing=$true; pid=$session.process.Id; run=$session.run; rolloutsDisabled=$session.rolloutsDisabled }
         return
     }
