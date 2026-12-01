@@ -1062,12 +1062,13 @@ fn gate_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
     if mode == Mode::Daily && shown && window.label().starts_with("panel-") {
         value["recent"] = shared.services.recent_sessions();
         value["ledger"] = shared.services.ledger_snapshot();
+        value["subscription"] = crate::m3_settings::read()["subscription"].clone();
     }
     value
 }
 
 #[tauri::command]
-fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
+fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>, known_details: Option<Value>) -> Value {
     let label = window.label();
     if !label.starts_with("workspace-") && !label.starts_with("companion-") { return Value::Null; }
     let alias = alias_for(label);
@@ -1092,15 +1093,28 @@ fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         });
         (value, target.filter(|_| shown && active), slot.binding_generation, shown)
     };
-    let identity = shared.services.snapshot(target.as_ref(), generation);
-    let analytics = if shown && value["route"].as_str().is_some_and(|route|
-        matches!(route, "analytics" | "usage" | "tokens" | "requests" | "speed" | "quota" | "models" | "insights" | "cache"))
-    { shared.services.local_analytics() } else { Value::Null };
-    let diagnostics = if target.is_some() { shared.services.workbench_snapshot(target.as_ref(), generation) } else { Value::Null };
+    let mut identity = shared.services.snapshot(target.as_ref(), generation);
+    let route = value["route"].as_str().unwrap_or("context");
+    let detail = matches!(route, "context" | "workbench" | "overview" | "history" | "diagnostics" | "turns" | "turn-detail");
+    let known = detail && !identity["rolloutRevision"].is_null() && known_details.as_ref().is_some_and(|known| {
+        known["revision"] == identity["rolloutRevision"] && known["generation"] == identity["bindingGeneration"]
+            && known["threadId"] == identity["threadId"]
+    });
+    let diagnostics = if detail && !known && target.is_some() {
+        shared.services.workbench_snapshot(target.as_ref(), generation)["diagnostics"].clone()
+    } else { Value::Null };
+    // Analysis routes pull their own summaries and page data. Keep only readings
+    // needed by the workbench chrome unless a route displays session cards.
+    if !detail && !matches!(route, "requests" | "tokens" | "cache") {
+        if let Some(fields) = identity.as_object_mut() {
+            fields.remove("activity");
+        }
+    }
     let latest = shared.session.lock().unwrap().slots[alias].binding_generation;
     if generation == latest {
         value["identity"] = identity;
-        value["diagnostics"] = diagnostics["diagnostics"].clone();
+        if known { value["diagnosticsUnchanged"] = Value::Bool(true); }
+        else { value["diagnostics"] = diagnostics; }
     } else {
         value["identity"] = json!({"status":"unknown","reason":"binding-generation-moved","bindingGeneration":latest});
         value["scope"]["bindingGeneration"] = json!(latest);
@@ -1110,7 +1124,6 @@ fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         value["scope"]["bound"] = json!(matches!(status.as_str(), "bound" | "pinned"));
     }
     if shown {
-        value["analytics"] = analytics;
         value["workbenchLayout"] = shared.workbench_layout.lock().unwrap().clone();
         value["analyticsSettings"] = shared.analytics_settings.lock().unwrap().clone();
         value["viewerVersion"] = json!(crate::release_settings::VERSION);
@@ -1121,6 +1134,51 @@ fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         }
     }
     value
+}
+
+fn analytics_route(route: &str) -> Option<&'static str> {
+    match route {
+        "analytics" | "usage" | "tokens" | "requests" | "cache" => Some("analytics"),
+        "speed" => Some("speed"),
+        "quota" | "models" => Some("quota"),
+        "insights" => Some("insights"),
+        _ => None,
+    }
+}
+
+#[tauri::command]
+async fn gate_m3_analytics(window: WebviewWindow, app: AppHandle, query: Value) -> Result<Value, String> {
+    let route = query["route"].as_str().and_then(analytics_route).ok_or("invalid-analytics-route")?;
+    if !query.is_object() || query.to_string().len() > 8192 { return Err("invalid-analytics-query".into()); }
+    let label = window.label();
+    if !label.starts_with("workspace-") && !label.starts_with("companion-") { return Err("analytics-view-unavailable".into()); }
+    {
+        let shared = app.state::<Shared>();
+        let session = shared.session.lock().unwrap();
+        let slot = session.slots.get(alias_for(label)).ok_or("unknown-surface")?;
+        if session.mode != Mode::Daily || !slot.dock.is_some_and(|kind| label.starts_with(kind.label()))
+            || !visibility(surface(slot,label)) || analytics_route(slot.route) != Some(route)
+        {
+            return Err("analytics-view-unavailable".into());
+        }
+    }
+    tauri::async_runtime::spawn_blocking(move || app.state::<Shared>().services.analytics_page(route,&query))
+        .await.map_err(|_| "analytics-query-unavailable".to_owned())?
+}
+
+#[tauri::command]
+fn gate_m3_archive_preview(window: WebviewWindow, shared: State<'_, Shared>, thread_id: String) -> Result<Value, String> {
+    let label = window.label();
+    {
+        let session = shared.session.lock().unwrap();
+        let slot = session.slots.get(alias_for(label)).ok_or("unknown-surface")?;
+        if session.mode != Mode::Daily || slot.route != "insights" || label.starts_with("panel-")
+            || m3_source(slot,label).is_none()
+        {
+            return Err("archive-view-unavailable".into());
+        }
+    }
+    shared.services.analytics_preview(&thread_id)
 }
 
 fn m3_source(slot: &Slot, label: &str) -> Option<Surface> {
@@ -1237,13 +1295,14 @@ fn release_snapshot(window: &WebviewWindow, shared: &Shared, context: &ReleaseCo
     let statistics = shared.services.cache_status();
     let diagnostics = release::diagnostics(&connection, &statistics);
     let (model, cli) = release::config_state(&identity);
+    let technical = shared.services.workbench_snapshot(context.target.as_ref(), context.generation)["diagnostics"]["technical"].clone();
     let mut quota = identity["quota"].clone();
     quota["reminder"] = if shared.integration_targets.is_empty() && !shared.services.evidence_mode() { release::reminder(&identity) } else { Value::Null };
     json!({"version":release::VERSION,"preferences":state["preferences"],"recommendedBackup":state["recommendedBackup"],
         "connection":connection,"diagnostics":{"preview":diagnostics,"statisticsBytes":statistics["bytes"]},
-        "statistics":statistics,"model":model,"cli":cli,"quota":quota,
+        "statistics":statistics,"model":model,"cli":cli,"quota":quota,"technical":technical,
         "cache":release::cache(&identity),"recovery":release::recovery(&identity),"proxy":release::proxy(),
-        "updates":release::update_status()})
+        "subscription":crate::m3_settings::read()["subscription"],"updates":release::update_status()})
 }
 
 #[tauri::command]
@@ -1281,7 +1340,18 @@ async fn release_action(window: WebviewWindow, shared: State<'_,Shared>, action:
             copy_viewer_text(context.surface.window,&text)?;
             Ok(json!({"ok":true}))
         }
-        "clear-statistics" => Ok(shared.services.clear_statistics()),
+        "clear-statistics" => {
+            let result = shared.services.clear_statistics();
+            shared.services.refresh();
+            Ok(result)
+        }
+        "open-diagnostics-folder" => { release::open_diagnostics_folder()?; Ok(json!({"ok":true})) }
+        "save-subscription" => {
+            let subscription = payload.get("subscription").ok_or("invalid-analytics-settings")?;
+            let saved = crate::m3_settings::write(&json!({"subscription":subscription}))?;
+            *shared.analytics_settings.lock().unwrap() = saved.clone();
+            Ok(saved)
+        }
         "open-official" => { release::open_official(payload["target"].as_str().ok_or("unknown-official-entry")?)?; Ok(json!({"ok":true})) }
         "probe-proxy" => tauri::async_runtime::spawn_blocking(release::probe_proxy).await.map_err(|_| "proxy-probe-failed".to_owned()),
         "check-updates" => Ok(release::update_status()),
@@ -1299,6 +1369,7 @@ async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, r
         if session.mode != Mode::Daily { return Err("daily-mode-required".into()); }
         let slot = session.slots.get(alias).ok_or("unknown-surface")?;
         let origin = m3_source(slot, label).ok_or("viewer-not-active")?;
+        if action == "pin-archive" && (slot.route != "insights" || label.starts_with("panel-")) { return Err("archive-view-unavailable".into()); }
         let host = if label.starts_with("panel-") { slot.host.clone() } else { slot.dock_origin.clone() };
         (origin, host, slot.binding_generation)
     };
@@ -1354,7 +1425,7 @@ async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, r
     }
     if let Some(kind) = selected { ensure_dock_window(&app, &shared, alias, kind)?; }
     let route = route.as_deref().map(|route| dock_route(route).ok_or("unknown-route")).transpose()?;
-    let state = if action == "open-thread" { state } else { state.map(bounded_view_state).transpose()? };
+    let state = if action == "pin-archive" { state } else { state.map(bounded_view_state).transpose()? };
     let return_host = host.filter(|host| can_return_to(host, &shared.integration_targets));
     let (send, receive) = std::sync::mpsc::sync_channel(1);
     let source_label = label.to_owned();
@@ -1378,7 +1449,7 @@ fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, route: Option
         let mut session = shared.session.lock().unwrap();
         let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
         if m3_source(slot, label).map(|surface| surface.window) != Some(origin.window) { return Err("viewer-not-active".into()); }
-        if action == "open-thread" {
+        if action == "pin-archive" {
             if return_host.is_none() || !same_target(return_host.as_ref(), slot.host.as_ref()) { return Err("source-window-unavailable".into()); }
             let id = state.as_ref().and_then(|state| state["threadId"].as_str()).ok_or("unverified-thread")?;
             shared.services.pin_workbench_thread(slot.host.as_ref(), id)?;
@@ -2024,11 +2095,13 @@ async fn gate_cli_info(window: WebviewWindow) -> Result<Value, String> {
     {
         return Ok(json!({"available":false, "directory":null, "version":null, "model":null}));
     }
-    Ok(json!({"available":available, "directory":directory, "version":version, "model":null}))
+    let directory_available = directory.as_deref().is_some_and(|path| Path::new(path).is_absolute() && Path::new(path).is_dir());
+    Ok(json!({"available":available, "directory":directory, "directoryAvailable":directory_available, "version":version, "model":null}))
 }
 
 #[tauri::command]
-fn gate_cli_launch(window: WebviewWindow, shared: State<'_, Shared>, directory: String, model: Option<String>) -> Result<Value, String> {
+fn gate_cli_launch(window: WebviewWindow, shared: State<'_, Shared>, directory: String, model: Option<String>, sandbox: Option<String>) -> Result<Value, String> {
+    if sandbox.as_deref().is_some_and(|mode| mode != "read-only") { return Err("cli-invalid-sandbox".into()); }
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_CONSOLE};
     let (host, generation) = cli_target(&window, &shared).ok_or("cli-unavailable")?;
@@ -2282,7 +2355,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
         .invoke_handler(tauri::generate_handler![gate_snapshot, gate_action, gate_rendered, gate_pin, gate_unpin,
             gate_navigate, gate_preferences, gate_pin_recent, gate_search_sessions, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
             gate_control_snapshot, gate_control_action,
-            gate_m3_snapshot, gate_m3_action, gate_m3_fixture_ack, release_state, release_action])
+            gate_m3_snapshot, gate_m3_analytics, gate_m3_archive_preview, gate_m3_action, gate_m3_fixture_ack, release_state, release_action])
         .setup(move |app| {
             let aliases: &[&str] = if mode == Mode::Standalone { &["standalone"] } else { &["A", "B"] };
             let surfaces: &[&str] = if mode == Mode::Standalone { &["panel"] } else { &["bar", "orb", "panel"] };
@@ -2519,8 +2592,13 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
         fixture_result(&session,"m3-returns-to-exact-owned-host","A",restored);
         note(if restored { "returned to owned host" } else { "return focus unavailable" });
         let fixture_session = session.clone();
+        let fixture_ui = app.clone();
         let reopened = restored && app.run_on_main_thread(move || {
-            let _ = apply_action(&mut fixture_session.lock().unwrap(), "bar-A", "open-panel", None);
+            let opened = apply_action(&mut fixture_session.lock().unwrap(), "bar-A", "open-panel", None);
+            if let Ok(invalidations) = opened {
+                notify_invalidations(&fixture_ui, invalidations);
+                focus_panel(&fixture_ui, "A");
+            }
         }).is_ok() && until(1500, || fixture::foreground() == session.lock().unwrap().slots["A"].panel.window)
             && send("panel", "companion", None, None) && until(2000, || fixture::foreground() == session.lock().unwrap().slots["A"].companion.window);
         let closed = reopened && send("companion","close-companion",None,None) && until(1500, || {

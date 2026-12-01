@@ -10,7 +10,7 @@ use std::sync::{Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const HELP: &str = "Codex Context Viewer CLI\n\n  statusline [--thread ID] [--json]\n  install-cli | status-cli | restore-cli [--profile PATH] [--json]\n  usage [--period day|week|month|all] [--account ID|unassigned] [--model MODEL] [--source desktop|cli] [--json]\n  monitor [--thread ID,ID] [--cwd PATH] [--interval MS] [--once] [--compact] [--json]\n  dashboard [--port PORT] [--no-open]\n\nUsage is grouped by UTC dates. Day is today, week is the last 7 dates, and month is the last 30 dates. Status-line installation applies only to a Viewer-managed Codex profile.";
+const HELP: &str = "Codex Context Viewer CLI\n\n  statusline [--thread ID] [--json]\n  install-cli | status-cli | restore-cli [--profile PATH] [--json]\n  usage [--period day|week|month|all] [--account ID|unassigned] [--model MODEL] [--source desktop|cli] [--json]\n  monitor [--thread ID,ID] [--cwd PATH] [--interval MS] [--once] [--compact] [--json]\n  dashboard [--port PORT] [--no-open]\n\nExamples:\n  ViewerCLI.cmd usage --period week --json\n  ViewerCLI.cmd monitor --once --compact\n  ViewerCLI.cmd dashboard --port 0 --no-open\n\nUsage days use UTC: day = today, week = last 7 days, month = last 30 days.\nLong reads report progress on stderr. --json writes only JSON to stdout.\nStatus-line install and restore use a Viewer-managed profile.";
 
 struct Options {
     values: BTreeMap<String, String>,
@@ -41,15 +41,22 @@ fn data_root() -> io::Result<PathBuf> {
     Ok(root)
 }
 
-fn collect(ids: &[String]) -> io::Result<Collector> {
+fn collect(ids: &[String], show_progress: bool) -> io::Result<Collector> {
     let root = data_root()?;
     let mut reader = if ids.is_empty() { Collector::open_live(root)? } else { Collector::with_allowed_ids(root, ids)? };
     let began = Instant::now();
     let mut prior = None;
     let mut idle = 0;
+    let mut next_notice = Duration::from_millis(850);
     loop {
         refresh(&mut reader)?;
-        if reader.coverage_complete() || began.elapsed() >= Duration::from_secs(20) { break; }
+        let elapsed = began.elapsed();
+        if reader.coverage_complete() || elapsed >= Duration::from_secs(20) { break; }
+        if show_progress && elapsed >= next_notice {
+            eprintln!("Reading local sessions ({} indexed, {} discovered)…",
+                reader.diagnostics().indexed_sessions, reader.candidate_count());
+            next_notice = elapsed + Duration::from_secs(2);
+        }
         let revision = reader.catalog_revision();
         idle = if prior == Some(revision) { idle + 1 } else { 0 };
         if idle >= 4 { break; }
@@ -107,7 +114,7 @@ fn compact(value: &Value) -> String {
 fn statusline(opts: Options) -> Result<(), Box<dyn Error>> {
     let ids = thread_ids(opts.get("--thread"))?;
     if ids.len() > 1 { return Err("statusline accepts one chat".into()); }
-    let reader = collect(&ids)?;
+    let reader = collect(&ids,false)?;
     let chat = ids.first().and_then(|id| reader.session(id)).or_else(|| {
         ids.is_empty().then(|| reader.sessions().filter(|chat| chat.activity.session_source == "cli").max_by_key(|chat| timeline_key(chat))).flatten()
     });
@@ -121,7 +128,7 @@ fn monitor(opts: Options) -> Result<(), Box<dyn Error>> {
     if wanted.is_some_and(|path| !path.is_absolute()) { return Err("monitor cwd must be absolute".into()); }
     let interval = opts.get("--interval").unwrap_or("1500").parse::<u64>()?;
     if !(200..=60_000).contains(&interval) { return Err("monitor interval must be 200–60000 ms".into()); }
-    let mut reader = collect(&ids)?;
+    let mut reader = collect(&ids,true)?;
     loop {
         let mut chats = reader.sessions().filter(|chat| (ids.is_empty() || ids.contains(&chat.thread_id))
             && wanted.is_none_or(|path| chat.activity.cwd.as_deref().is_some_and(|cwd| Path::new(cwd).as_os_str().eq_ignore_ascii_case(path.as_os_str()))))
@@ -150,7 +157,7 @@ fn usage(opts: Options) -> Result<(), Box<dyn Error>> {
     if source.is_some_and(|key| !matches!(key, "cli"|"desktop")) { return Err("unrecognized request source".into()); }
     let end = unix_millis() / 1000;
     let since_day = if days == 0 { 0 } else { (end / 86400).saturating_sub(days - 1) };
-    let reader = collect(&[])?;
+    let reader = collect(&[],true)?;
     let mut sums = BTreeMap::<&str, u64>::new();
     let mut cost = None;
     let mut used_buckets = 0u64;

@@ -7,7 +7,7 @@
 Codex Context Viewer 是面向 Microsoft Store 版 Codex 的 Windows x64 独立监控工具。启动后，顶栏、圆球和紧凑浮层跟随 Codex 窗口。需要核对调用、回合或费用时，可以打开独立工作台或右侧伴生视图。
 
 - **日常读数**涵盖上下文占用、长短周期额度快照、生成速度、累计 Token 与实时请求。
-- **工作台**的 12 个模块支持布局预设与自定义，覆盖上下文解剖、执行轨迹、模型对比、活动热力图和会话档案。费用卡独立展示参考 API 计价、缓存节省与缺价笔数。
+- **工作台**的 12 个模块支持日常、排障和自定义布局。总览可临时打开隐藏模块。用量明确区分最近请求、本会话累计和本机累计。费用明细区分 API 参考估算、缺费率和订阅实付。
 - **会话跟随**在可见文本唯一匹配后自动更新。识别未完成时可看原因、搜索历史会话后固定，或直接粘贴官方会话深链。
 - **本机管理**支持简中、繁中和英文，可复制或导出脱敏诊断。安装、更新、回滚和卸载均由使用者明确触发。
 
@@ -19,7 +19,8 @@ Codex Context Viewer 是面向 Microsoft Store 版 Codex 的 Windows x64 独立�
 | --- | --- |
 | ![顶栏和六瓣圆球](docs/assets/controls.png) | ![紧凑浮层](docs/assets/compact-panel.png) |
 | [12 模块工作台](docs/assets/workbench.png) | [CTX-25 费用与缓存](docs/assets/cost-and-cache.png) |
-| [速度走势和活动热力图](docs/assets/speed-and-activity.png) | [深色设置](docs/assets/dark-settings.png) |
+| [用量与活动热力图](docs/assets/speed-and-activity.png) | [新设置首页](docs/assets/compact-settings.png) |
+| [484 px 伴生栏](docs/assets/companion.png) | [深色设置](docs/assets/dark-settings.png) |
 
 ### 下载安装
 
@@ -52,7 +53,7 @@ if ($actual -ine $expected) { throw 'SHA256 校验失败' }
 
 ## English
 
-Codex Context Viewer is an independent Windows x64 overlay and workbench for the Microsoft Store edition of Codex. Its compact title-bar readings, radial shortcuts, and side companion follow the active Codex window. The workbench provides 12 modules, configurable layouts, usage and cache accounting, execution traces, speed comparison, and activity history. The screenshots above show the source build on `main` with synthetic data.
+Codex Context Viewer is an independent Windows x64 overlay and workbench for the Microsoft Store edition of Codex. Its compact title-bar readings, radial shortcuts, and side companion follow the active Codex window. The workbench has 12 modules, quick daily and debugging layouts, and temporary access to hidden modules. Usage views distinguish the latest request, session totals, and device totals. Archive previews leave the current chat binding intact until you explicitly pin another chat. The screenshots above show the source build on `main` with synthetic data.
 
 **Install** on Windows 11 x64 with WebView2 Runtime. Download the [v0.2.0 ZIP][zip] and [SHA256 file][sha], run the PowerShell check above, then extract the ZIP and open `Install.cmd`. The binaries are unsigned. Use the system tray to restore hidden Viewer controls. See the [User Guide](docs/使用指南.md) and [Release Notes](docs/Release-Notes-0.2.0.md) for updates, rollback, and data retention.
 

@@ -48,6 +48,11 @@
 .m2-panel input { caret-color: var(--focus); }
 .m2-panel input::placeholder { color: var(--muted); opacity: 1; }
 
+.m2-settings-header .m2-back { margin: 0; }
+.m2-settings-header .m2-back svg { transform: rotate(180deg); }
+.m2-settings-header { border-bottom: 1px solid var(--line); }
+.m2-paid-form, .m2-chat-total { display: grid; gap: 8px; border-block-start: 1px solid var(--line); padding-block-start: 10px; }
+.m2-paid-form .m2-row-field input { min-width: 0; width: 100%; padding: 5px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); }
 .m2-panel .m2-panel-header {
   display: flex;
   justify-content: space-between;
@@ -95,7 +100,7 @@
 .m2-panel .m2-tabs button:hover { background: var(--quiet); color: var(--ink); }
 .m2-panel .m2-tabs button[aria-selected="true"] { border-color: var(--indigo); color: var(--indigo); }
 .m2-panel-scroll { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; }
-.m2-panel-scroll > [role="tabpanel"] { padding: 15px 16px 18px; }
+.m2-panel-scroll > #m2-pane { padding: 15px 16px 18px; }
 .m2-panel .m2-section, .m2-panel .m2-pin { display: flex; flex-direction: column; align-items: stretch; gap: 10px; }
 .m2-pin { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px; }
 .m2-section-heading { display: flex; min-height: 23px; align-items: center; gap: 8px; }
@@ -223,8 +228,6 @@
 .m2-record-summary > strong { margin-left: auto; color: var(--ink); font-weight: 620; }
 .m2-record-summary > span { max-width: 100%; overflow-wrap: anywhere; }
 .m2-record-values { color: var(--muted); font-size: 11px; }
-.m2-cli-confirm { display: grid; gap: 8px; padding: 9px; border-radius: 8px; background: var(--quiet); }
-.m2-cli-confirm code { overflow-wrap: anywhere; font-size: 12px; }
 .m2-set-note { border-top: 1px solid var(--line); padding-top: 8px; }
 .m2-panel .m2-feedback { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 34px; padding: 5px 10px; background: var(--indigo-bg); color: var(--indigo); font-size: 12px; }
 .m2-panel .m2-feedback.is-error { background: var(--red-bg); color: var(--red); }
@@ -236,7 +239,7 @@
   .m2-tabs { padding-inline: 5px; }
   .m2-panel .m2-tabs button { gap: 3px; font-size: 11px; }
   .m2-panel .m2-tabs svg { display: none; }
-  .m2-panel-scroll > [role="tabpanel"] { padding-inline: 10px; }
+  .m2-panel-scroll > #m2-pane { padding-inline: 10px; }
   .m2-metric { padding-inline: 6px; }
   .m2-panel .m2-metric dd { font-size: 13px; }
 }

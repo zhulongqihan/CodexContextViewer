@@ -9,7 +9,7 @@ const [output, modulePath, edge] = process.argv.slice(2);
 const require = createRequire(import.meta.url);
 const { chromium } = require(modulePath);
 const assets = fileURLToPath(new URL("../../m1-view/", import.meta.url));
-const served = new Set(["daily.html", "daily.mjs", "daily.css", "panel.mjs", "panel.css", "surfaces.mjs", "surfaces.css", "m4-settings.mjs", "m4-labels.mjs", "m4-settings.css", "quotas.mjs", "connection.mjs", "control.html", "control.mjs", "control.css"]);
+const served = new Set(["daily.html", "daily.mjs", "daily.css", "panel.mjs", "panel.css", "surfaces.mjs", "surfaces.css", "m4-settings.mjs", "m4-labels.mjs", "m4-settings.css", "quotas.mjs", "connection.mjs", "live-dom.mjs", "control.html", "control.mjs", "control.css"]);
 const mime = { html:"text/html; charset=utf-8", mjs:"text/javascript; charset=utf-8", css:"text/css; charset=utf-8" };
 const host = http.createServer(async (request, response) => {
   const file = new URL(request.url, "http://127.0.0.1").pathname.slice(1) || "daily.html";
@@ -182,7 +182,7 @@ try {
   pass("context-ui","四标签单列、四项指标、稳定搜索、深链与已确认的历史会话固定");
   const speedPanel = await open("panel",484,648,"speed");
   const speedBasis = speedPanel.locator('[data-speed-basis="client-observed-turn"]');
-  assert.match(await speedBasis.textContent(), /日志开始和完成的时间差/);
+  assert.match(await speedBasis.textContent(), /按这轮开始到结束的时间计算，含等待/);
   assert.match(await speedPanel.locator('[role="tabpanel"]').textContent(), /128\.2 Token\/s/);
   await speedPanel.context().close();
   pass("speed-from-rollout-timing","显示真实轮次均速并标明客户端时间差口径");
@@ -232,6 +232,10 @@ try {
   const tokenPanel = await open("panel",484,648,"tokens");
   await tokenPanel.locator('div[role="tabpanel"]').waitFor();
   await shot(tokenPanel,"05-用量.png");
+  await tokenPanel.evaluate(() => Object.assign(window.fixtureState.ledger.totals ??= {...window.fixtureState.identity.activity.totals},{estimatedUsd:null,missingRateRequests:2}));
+  await tokenPanel.getByText("缺费率",{exact:true}).waitFor();
+  await tokenPanel.evaluate(() => Object.assign(window.fixtureState.ledger.totals,{estimatedUsd:0,missingRateRequests:0}));
+  await tokenPanel.getByText("已记录为 0",{exact:true}).waitFor();
   await tokenPanel.locator('[data-control="usage-view"]').selectOption("reference");
   await tokenPanel.locator('[data-control="cost-mode"]').selectOption("mixedMode");
   await tokenPanel.locator('[data-action="save-usage"]').click();
@@ -265,12 +269,12 @@ try {
   assert.ok(await requestsPanel.locator(".m2-records > li").count() > 1);
   pass("usage-and-requests","费用口径与默认视图、账本来源/账号、实时请求筛选和排序");
   const cli = await open("panel",484,648,"cli");
-  await cli.locator('[data-action="confirm-cli"]').click();
-  await cli.getByText("沿用本机 CLI 登录态，以只读工作区模式启动。",{exact:true}).waitFor();
+  await cli.locator('[data-action="launch-cli"]').waitFor();
   assert.equal(await cli.evaluate(() => window.calls.some(([command]) => command === "gate_cli_launch")),false);
   await cli.locator('[data-action="launch-cli"]').click();
   await called(cli,"gate_cli_launch");
-  pass("cli-confirmation","确认之前不发原生启动指令");
+  assert.equal(await cli.evaluate(() => window.calls.find(([command]) => command === "gate_cli_launch")?.[1]?.sandbox),"read-only");
+  pass("cli-confirmation","单次确认同时说明项目、模型和只读工作区，确认前不启动");
   await panel.locator('[data-pref="locale"]').selectOption("zh-TW");
   await panel.waitForFunction(() => document.documentElement.lang === "zh-TW");
   await panel.locator('[data-pref="locale"]').selectOption("en");
@@ -285,7 +289,7 @@ try {
   await menu.getByRole("button",{name:"显示悬浮圆球"}).click();
   await menu.waitForFunction(()=>window.fixtureState.preferences.orbVisible===true);
   const settings = await open("panel",484,648,"settings",{preferences:{...fixture.preferences,orbVisible:false}});
-  await settings.locator('[data-pref="orbVisible"]').selectOption("true");
+  await settings.locator('[data-m4-change="orbVisible"],input[name="orbVisible"]').check();
   await settings.waitForFunction(() => window.fixtureState.preferences.orbVisible === true);
   pass("orb-recovery","更多菜单和设置恢复圆球，原生托盘由生命周期阶段核对");
   await settings.locator('[data-axis="0"]').fill("-116");
@@ -299,6 +303,7 @@ try {
   assert.match(await pinnedBar.locator('[data-route="context"]').getAttribute("aria-label"), /已固定/);
   assert.equal(await pinnedBar.locator(".ccv-context-symbol > svg + svg").isVisible(),true);
   assert.equal(await pinnedBar.locator(".ccv-topbar").boundingBox().then(box=>box.height),24);
+  assert.deepEqual(await clipped(pinnedBar),[]);
   await shot(pinnedBar,"08-标题区完整控制条.png");
   await pinnedBar.locator('.ccv-rail-unpin').click();
   await called(pinnedBar,'gate_unpin');

@@ -2,6 +2,7 @@ import { createReleaseSettings } from './m4-settings.mjs';
 import { releaseLabel } from './m4-labels.mjs';
 import { connectionStatus } from './connection.mjs';
 import { quotaWindows } from './quotas.mjs';
+import { patchChildren } from './live-dom.mjs';
 
 const TAB_ROUTES = ['context', 'quota', 'tokens', 'speed'];
 const TAB_LABELS = { context:'chatTab', quota:'quotaTab', tokens:'usageTab', speed:'speedTab' };
@@ -15,6 +16,12 @@ const copy = {
   quotaRemaining:['剩余额度','剩餘額度','Quota left'], contextLeft:['还可用 {value} Token','還可用 {value} Token','{value} tokens left'],
   latestAverage:['上一轮平均速度','上一輪平均速度','Last turn average'], lastReported:['上一轮上报速度','上一輪回報速度','Last reported rate'],
   waitIncluded:['含等待','含等待','Includes waiting'], sessionEstimate:['本会话参考费用','本對話參考費用','Estimated chat cost'],
+  localTotal:['本机累计','本機累計','Local total'], localSlice:['本机近期记录','本機近期記錄','Recent local records'],
+  chatTotal:['本会话累计','本對話累計','Chat total'], chatSlice:['本会话近期记录','本對話近期記錄','Recent chat records'],
+  realZero:['已记录为 0','已記錄為 0','Recorded zero'],
+  unreported:['未上报','未回報','Not reported'], missingRate:['缺费率','缺費率','Missing rate'],
+  notEntered:['未填写','未填寫','Not entered'],
+  settingsBack:['返回','返回','Back'],
   sampledLast:['上次采样','上次取樣','Last sampled'], notReported:['暂无报告','暫無回報','Not reported yet'],
   quotaHistorical:['上次剩余','上次剩餘','Last available'], openFullFallback:['旁边放不下，可打开独立全页。','旁邊放不下，可開啟獨立全頁。','No space beside Codex. Open the workspace instead.'],
   findChat:['查找会话','尋找對話','Find a chat'], chatSearch:['搜索项目或会话摘要','搜尋專案或對話摘要','Search projects or chat previews'],
@@ -92,8 +99,8 @@ const copy = {
   sort: ['排序', '排序', 'Sort'], status: ['状态', '狀態', 'Status'], moreRows: ['加载更多', '載入更多', 'Show more'],
   recentRecords: ['最近请求', '最近請求', 'Recent requests'], noSpeed: ['当前会话没有可核验的速度样本。', '目前對話沒有可核對的速度樣本。', 'No verified timing samples for this chat.'],
   latestSpeed: ['最近有测速记录的轮次', '最近有測速記錄的輪次', 'Latest turn with timing data'], noChanges: ['当前会话尚无已记录的上下文异动。', '目前對話尚無已記錄的上下文異動。', 'No context changes recorded for this chat.'],
-  measuredTurn: ['客户端可观测轮次均速，按本轮输出 Token 除以日志开始和完成的时间差。', '用戶端可觀測輪次均速，按此輪輸出 Token 除以日誌開始和完成的時間差。', 'Client-observed turn average: output tokens divided by the elapsed time between the logged turn start and completion.'],
-  durationTurn: ['轮次均速，按本轮输出 Token 除以日志上报的轮次耗时。', '輪次均速，按此輪輸出 Token 除以日誌回報的輪次耗時。', 'Turn average: output tokens divided by the reported turn duration.'],
+  measuredTurn: ['按这轮开始到结束的时间计算，含等待。', '按這輪開始至結束的時間計算，含等待。', 'Measured across the whole turn, including waiting.'],
+  durationTurn: ['按 Codex 记录的本轮耗时计算。', '按 Codex 記錄的本輪耗時計算。', 'Based on the turn duration recorded by Codex.'],
   reportedTurn: ['该速度由本地日志直接上报。', '此速度由本機日誌直接回報。', 'This rate is reported directly in the local log.'],
   recentTurns: ['最近完成轮次', '最近完成輪次', 'Recent completed turns'], turnRate: ['轮次平均速度', '輪次平均速度', 'Turn-average rate'],
   compaction: ['上下文压缩', '上下文壓縮', 'Context compacted'], context_trim: ['上下文裁剪', '上下文裁剪', 'Context trimmed'],
@@ -103,10 +110,16 @@ const copy = {
   hostModelHelp: ['此处显示本地记录中的模型。需要修改宿主模型时，请在 Codex 内选择。', '此處顯示本機記錄中的模型。需要修改宿主模型時，請在 Codex 內選擇。', 'Shows the model in local records. Choose a different host model in Codex.'],
   cliModel: ['CLI 模型', 'CLI 模型', 'CLI model'], defaultModel: ['CLI 默认模型', 'CLI 預設模型', 'CLI default model'],
   cliMissing: ['未检测到可启动的 Codex CLI。', '未偵測到可啟動的 Codex CLI。', 'No launchable Codex CLI was found.'],
-  cliDescription: ['按下启动后打开独立的 Codex CLI。', '按下啟動後開啟獨立的 Codex CLI。', 'Launch opens a separate Codex CLI.'],
+  cliDescription: ['确认项目与模型后，在新终端打开 Codex。', '確認專案與模型後，在新終端開啟 Codex。', 'Review the project and model to open Codex in a new terminal.'],
+  cliSandbox:['项目权限','專案權限','Project permissions'], cliReadOnly:['只读沙箱','唯讀沙箱','Read-only sandbox'],
+  cliNeedsChat:['先识别或固定一条会话，再从该项目启动。','先辨識或固定對話，再從該專案啟動。','Identify or pin a chat to use its project.'],
+  cliProjectGone:['找不到项目目录。请检查目录是否已移动或删除。','找不到專案資料夾。請檢查資料夾是否已移動或刪除。','The project folder is missing. Check whether it moved.'],
+  cliModelInvalid:['模型名称不受支持。请改用 CLI 默认模型。','模型名稱不受支援。請改用 CLI 預設模型。','The model name is invalid. Try the CLI default.'],
+  cliSwitched:['当前会话已切换。请回到此会话再试。','目前對話已切換。請返回此對話再試。','The active chat changed. Return to this chat and try again.'],
+  cliPermission:['无法打开终端。请检查 Windows 权限后重试。','無法開啟終端。請檢查 Windows 權限後再試。','Could not open a terminal. Check Windows permissions and try again.'],
   cliLogin: ['沿用本机 CLI 登录态，以只读工作区模式启动。', '沿用本機 CLI 登入狀態，以唯讀工作區模式啟動。', 'Uses your local CLI sign-in and starts with read-only workspace access.'],
   cwd: ['工作目录', '工作目錄', 'Working directory'], version: ['CLI 版本', 'CLI 版本', 'CLI version'],
-  launch: ['启动 CLI', '啟動 CLI', 'Launch CLI'], confirm: ['确认启动', '確認啟動', 'Confirm launch'], cancel: ['取消', '取消', 'Cancel'],
+  launch: ['启动 CLI', '啟動 CLI', 'Launch CLI'], confirm: ['确认启动 CLI', '確認啟動 CLI', 'Launch Codex CLI'], cancel: ['取消', '取消', 'Cancel'],
   launched: ['已启动 Codex CLI', '已啟動 Codex CLI', 'Codex CLI launched'], cliFailed: ['启动失败。请检查 CLI 与工作目录。', '啟動失敗。請檢查 CLI 與工作目錄。', 'Launch failed. Check the CLI and working directory.'],
   appearance: ['外观与停靠', '外觀與停駐', 'Appearance and placement'], system: ['跟随系统', '跟隨系統', 'System'],
   light: ['浅色', '淺色', 'Light'], dark: ['深色', '深色', 'Dark'], barMode: ['控制条', '控制列', 'Control bar'],
@@ -177,10 +190,14 @@ export function usageSummary(rows) {
     requests: rows.length, totalTokens: sum('totalTokens'), inputTokens: sum('inputTokens'),
     outputTokens: sum('outputTokens'), cachedInputTokens: sum('cachedInputTokens'), estimatedUsd: sum('estimatedUsd'),
     cacheSavingsUsd: sum('cacheSavingsUsd'), pricedRequests, unpricedRequests: rows.length - pricedRequests,
+    missingRateRequests: rows.filter(row => missingRate(row.unpricedReason)).length,
+    requestsMissingUsage: rows.filter(row => row.unpricedReason === 'usage-incomplete').length,
     requestsMissingUsage: rows.filter(row => ![row.inputTokens, row.cachedInputTokens, row.outputTokens, row.totalTokens].every(finite)).length
   };
 }
 
+const missingRate = reason => ['model-price-unknown','cache-write-price-unknown'].includes(reason);
+const totalRateReason = totals => totals?.missingRateRequests > 0 ? 'model-price-unknown' : null;
 const reasonLabel = reason => ({ 'model-price-unknown':'modelRateMissing', 'usage-incomplete':'usageMissing', 'usage-inconsistent':'usageInvalid', 'cache-write-price-unknown':'cacheRateMissing' }[reason]);
 
 export function referencePrice(row, pricing) {
@@ -209,56 +226,6 @@ export function ledgerSummary(report, { source = 'all', account = 'all' } = {}) 
   }));
 }
 
-// Keep live form controls, list rows and the scroll container mounted when a native frame arrives.
-const nodeKey = node => node.nodeType === 1 ? node.getAttribute('data-key') ?? node.getAttribute('data-focus') : null;
-const compatibleNode = (node, next) => node.nodeType === next.nodeType && node.nodeName === next.nodeName;
-
-function patchNode(node, next) {
-  if (node.nodeType !== 1) {
-    if (node.nodeValue !== next.nodeValue) node.nodeValue = next.nodeValue;
-    return;
-  }
-  if (node.hasAttribute('data-release-settings')) return;
-  for (const attribute of [...node.attributes]) {
-    if (!next.hasAttribute(attribute.name) && !(node.localName === 'details' && attribute.name === 'open')) {
-      node.removeAttribute(attribute.name);
-    }
-  }
-  for (const attribute of next.attributes) {
-    if (node.getAttribute(attribute.name) !== attribute.value) node.setAttribute(attribute.name, attribute.value);
-  }
-  // A native selection popup belongs to this exact <select>. Defer changing its options
-  // until blur, where painting catches up with the current account/route snapshot.
-  if (node.localName === 'select' && node === node.ownerDocument.activeElement) return;
-  patchChildren(node, next);
-  if (node.localName === 'select' && node.value !== next.value) node.value = next.value;
-}
-
-function patchChildren(parent, next) {
-  const previous = [...parent.childNodes];
-  const keyed = new Map(previous.map(node => [nodeKey(node), node]).filter(([key]) => key !== null));
-  const kept = new Set();
-  let cursor = parent.firstChild;
-  for (const wanted of next.childNodes) {
-    const key = nodeKey(wanted);
-    let existing = key === null
-      ? cursor && nodeKey(cursor) === null && compatibleNode(cursor, wanted) && cursor
-      : keyed.get(key);
-    if (existing && !compatibleNode(existing, wanted)) existing = null;
-    if (existing && kept.has(existing)) existing = null;
-    if (existing) {
-      if (existing !== cursor) parent.insertBefore(existing, cursor);
-      patchNode(existing, wanted);
-    } else {
-      existing = wanted.cloneNode(true);
-      parent.insertBefore(existing, cursor);
-    }
-    kept.add(existing);
-    cursor = existing.nextSibling;
-  }
-  for (const node of previous) if (!kept.has(node)) node.remove();
-}
-
 export function createPanel(root, api) {
   let snapshot = {};
   let route = 'context';
@@ -268,7 +235,8 @@ export function createPanel(root, api) {
   let cliInfo;
   let cliIdentity;
   let cliRequest = 0;
-  let cliConfirm = false;
+  let settingsReturn = 'context';
+  let paidDraft;
   let pending = '';
   let feedback = '';
   let error = false;
@@ -300,7 +268,13 @@ export function createPanel(root, api) {
   const r = key => escape(releaseLabel(locale(),key));
   const icon = key => api.icon?.(key) ?? '';
   const number = (value, decimals = 0) => finite(value) ? new Intl.NumberFormat(locale(), { maximumFractionDigits: decimals }).format(value) : '—';
-  const cost = value => finite(value) ? new Intl.NumberFormat(locale(), { style: 'currency', currency: 'USD', maximumFractionDigits: 6 }).format(value) : '—';
+  const recordedNumber = value => finite(value) ? number(value) : t('unreported');
+  const cost = (value, currency = 'USD') => finite(value) ? new Intl.NumberFormat(locale(), { style: 'currency', currency, maximumFractionDigits: 6 }).format(value) : t('unreported');
+  const estimatedCost = (value, reason) => {
+    if (finite(value)) return cost(value);
+    const key = reasonLabel(reason);
+    return key === 'modelRateMissing' || key === 'cacheRateMissing' ? t('missingRate') : key ? t(key) : t('unreported');
+  };
   const date = (value, terse = false) => {
     const when = timeValue(value);
     if (!finite(when)) return '—';
@@ -381,6 +355,9 @@ export function createPanel(root, api) {
   }
 
   function header() {
+    if (route === 'settings') return `<header class="m2-panel-header m2-settings-header">
+      <button type="button" class="m2-back" data-action="settings-back" data-focus="settings-back">${icon('chevron')}${title('settingsBack')}</button>
+      <h1 id="panel-title" tabindex="-1">${r('settings')}</h1>${action('close','close-panel')}</header>`;
     const active = panelRoute(route).tab;
     const tabs = TAB_ROUTES.map(key => `<button id="m2-tab-${key}" type="button" role="tab" aria-controls="m2-pane" aria-selected="${active === key}" tabindex="${active === key ? '0' : '-1'}" data-route="${key}" data-focus="tab-${key}">${icon(key)}<span>${title(TAB_LABELS[key])}</span></button>`).join('');
     const version = snapshot.viewerVersion;
@@ -460,7 +437,7 @@ export function createPanel(root, api) {
         <div><dt>${title('contextUse')}</dt><dd>${escape(pct(fraction))}</dd><small>${finite(remainder) ? escape(t('contextLeft').replace('{value}',number(remainder))) : title('notReported')}</small>${ready() && finite(fraction) ? `<span class="m2-context-reading">${number(used)} / ${number(limit)} Token</span>` : ''}</div>
         <div><dt>${title('quotaRemaining')}</dt><dd class="${quota?.state === 'stale' ? 'is-stale' : ''}">${escape(quotaLine)}</dd><small>${escape(quotaNote)}</small>${periodButtons(['short','week'],'chat')}</div>
         <div><dt>${title(reported ? 'lastReported' : 'latestAverage')}</dt><dd>${finite(speed?.tokensPerSecond) ? `${number(speed.tokensPerSecond,1)} <span>tok/s</span>` : '—'}</dd><small>${finite(speed?.tokensPerSecond) && !reported ? title('waitIncluded') : ''}</small></div>
-        <div><dt>${title('sessionEstimate')}</dt><dd>${escape(cost(recent.estimatedUsd ?? activity().totals?.estimatedUsd))}</dd></div>
+        <div><dt>${title('sessionEstimate')}</dt><dd>${escape(estimatedCost(recent.estimatedUsd ?? activity().totals?.estimatedUsd,totalRateReason(activity().totals)))}</dd></div>
       </dl>
       <div class="m2-overview-actions" data-key="chat-actions">${snapshot.workbenchEnabled ? `<button class="m2-primary" type="button" data-dock="workspace" data-focus="workspace">${title('workspaceHome')}</button>` : ''}${more()}</div>
       </section>${pinBlock()}`;
@@ -497,7 +474,7 @@ export function createPanel(root, api) {
     const pools = [...new Set((Array.isArray(quota.windows) ? quota.windows : []).map(window => window?.pool).filter(Boolean))];
     return `<section class="m2-section" data-key="quota-page"><div class="m2-section-heading"><h2>${title('quotaTitle')}</h2>${action('refresh', 'refresh')}</div>
       ${periodButtons(['auto','short','week','both'],'quota')}
-      ${snapshot.releaseReminder?.active ? `<p class="m2-caption m4-reminder" role="status">${r('reminderDue')} ${pct(snapshot.releaseReminder.remaining)}</p>` : ''}
+      ${snapshot.releaseReminder?.active ? `<p class="m2-caption m4-reminder" role="status">${r('reminderDue')} · ${pct(snapshot.releaseReminder.remaining)}${snapshot.releaseReminder.pool ? ` · ${escape(snapshot.releaseReminder.pool)}` : ''}</p>` : ''}
       ${ready() ? windows.map(quotaWindow).join('') : unknown()}
       ${snapshot.workbenchEnabled ? dockButton('accountHub','workspace-quota') : ''}
       ${pools.length ? `<details class="m2-caption" data-shared-pools><summary data-focus="shared-pools">${title('sharedPools')}</summary><ul>${pools.map(pool => `<li>${escape(pool)}</li>`).join('')}</ul></details>` : ''}
@@ -505,7 +482,10 @@ export function createPanel(root, api) {
   }
 
   const requestRows = (report = ledger()) => Array.isArray(report.requests) ? report.requests.filter(row => row && typeof row === 'object') : [];
-  const ledgerNote = (list = true) => snapshot.ledger ? `<p class="m2-caption">${title('ledgerScope')}${snapshot.ledger.coverage === 'partial' ? ` · ${title('partialLedger')}` : ''}${list && snapshot.ledger.requestsTruncated ? ` · ${title('truncated')}` : ''}</p>` : '';
+  const ledgerNote = (recent = true) => {
+    const name = snapshot.ledger ? (recent ? 'localSlice' : 'localTotal') : (recent ? 'chatSlice' : 'chatTotal');
+    return `<p class="m2-caption m2-scope-note"><strong>${title(name)}</strong>${snapshot.ledger?.coverage === 'partial' ? ` · ${title('partialLedger')}` : ''}${recent && snapshot.ledger?.requestsTruncated ? ` · ${title('truncated')}` : ''}</p>`;
+  };
 
   function filterControls(rows, requests) {
     const labels = new Map((Array.isArray(ledger().accounts) ? ledger().accounts : []).filter(entry => entry?.id && entry?.label).map(entry => [entry.id, entry.label]));
@@ -516,12 +496,26 @@ export function createPanel(root, api) {
 
   const pricingForLedger = () => activity().pricing?.model ? activity().pricing : ledger().pricing ?? activity().pricing ?? {};
 
-  function priceInfo(totals, rows = []) {
+  function paidEditor(paid) {
+    if (!paidDraft) return `<button type="button" class="m2-secondary" data-action="edit-paid" data-focus="edit-paid">${r('editPaid')}</button>`;
+    return `<form class="m2-paid-form" data-form="subscription" data-key="subscription-form">
+      <label class="m2-row-field"><span>${r('subscriptionAmount')}</span><input type="number" name="amount" data-focus="paid-amount" required min="0" max="1000000" step="any" value="${escape(paidDraft.amount ?? '')}"></label>
+      <label class="m2-row-field"><span>${r('subscriptionCurrency')}</span><input type="text" name="currency" data-focus="paid-currency" required maxlength="3" pattern="[A-Za-z]{3}" value="${escape(paidDraft.currency ?? paid?.currency ?? 'USD')}"></label>
+      <div class="m2-actions"><button type="submit" class="m2-primary" data-focus="save-paid">${r('save')}</button><button type="button" class="m2-secondary" data-action="cancel-paid" data-focus="cancel-paid">${title('cancel')}</button></div>
+    </form>`;
+  }
+
+  function priceInfo(totals, rows = [], editPayment = false) {
     const pricing = pricingForLedger();
     const coverage = finite(totals.requestsMissingUsage) && finite(totals.requests) ? `${number(totals.requests - totals.requestsMissingUsage)} / ${number(totals.requests)}` : '—';
     const reasons = [...new Set(rows.filter(row => !finite(row.estimatedUsd)).map(row => reasonLabel(row.unpricedReason)).filter(Boolean))];
-    return `<dl class="m2-metric-row cost">${metric('reference', cost(totals.estimatedUsd), '', true)}${metric('savings', cost(totals.cacheSavingsUsd))}${metric('actual', cost(pricing.subscriptionPaidUsd))}</dl>
-      <dl class="m2-detail-list">${detail('priced', number(totals.pricedRequests))}${detail('unpriced', number(totals.unpricedRequests))}${detail('usageCoverage', coverage)}${reasons.length ? detail('priceMissing', reasons.map(t).join(' · ')) : ''}${detail('priceSource', [pricing.version, pricing.currency].filter(Boolean).join(' · ') || t('unknown'))}${pricing.model ? detail('priceScope', pricing.model) : ''}${finite(pricing.inputUsdPerMillion) ? detail('input', `${cost(pricing.inputUsdPerMillion)} ${t('perMillion')}`) : ''}${finite(pricing.cachedInputUsdPerMillion) ? detail('cache', `${cost(pricing.cachedInputUsdPerMillion)} ${t('perMillion')}`) : ''}${finite(pricing.outputUsdPerMillion) ? detail('output', `${cost(pricing.outputUsdPerMillion)} ${t('perMillion')}`) : ''}</dl>`;
+    const paid = snapshot.subscription;
+    const payment = finite(paid?.amount) && /^[A-Z]{3}$/.test(paid.currency ?? '') ? cost(paid.amount,paid.currency)
+      : finite(pricing.subscriptionPaidUsd) ? cost(pricing.subscriptionPaidUsd) : t('notEntered');
+    const rate = reasons.some(reason => ['modelRateMissing','cacheRateMissing'].includes(reason))
+      ? 'model-price-unknown' : totalRateReason(totals);
+    return `<dl class="m2-metric-row cost">${metric('reference', estimatedCost(totals.estimatedUsd, rate), totals.estimatedUsd === 0 ? t('realZero') : '', true)}${metric('savings',cost(totals.cacheSavingsUsd))}</dl>
+      <dl class="m2-detail-list">${detail('actual',payment)}${detail('priced', number(totals.pricedRequests))}${detail('unpriced', number(totals.unpricedRequests))}${detail('usageCoverage', coverage)}${reasons.length ? detail('priceMissing', reasons.map(t).join(' · ')) : ''}${detail('priceSource', [pricing.version, pricing.currency].filter(Boolean).join(' · ') || t('unknown'))}${pricing.model ? detail('priceScope', pricing.model) : ''}${finite(pricing.inputUsdPerMillion) ? detail('input', `${cost(pricing.inputUsdPerMillion)} ${t('perMillion')}`) : ''}${finite(pricing.cachedInputUsdPerMillion) ? detail('cache', `${cost(pricing.cachedInputUsdPerMillion)} ${t('perMillion')}`) : ''}${finite(pricing.outputUsdPerMillion) ? detail('output', `${cost(pricing.outputUsdPerMillion)} ${t('perMillion')}`) : ''}</dl>${editPayment ? paidEditor(paid) : ''}`;
   }
 
   function listRows(rows, mode = 'requests') {
@@ -533,8 +527,8 @@ export function createPanel(root, api) {
       const source = row.source === 'desktop' ? 'desktop' : row.source === 'cli' ? 'cliShort' : 'unknown';
       return `<li><div class="m2-record-title"><strong>${escape(row.model || t('unknown'))}</strong><span>${escape(date(row.at ?? row.startedAt))}</span></div>
         <div class="m2-record-summary"><span class="m2-state ${key}">${title(key)}</span><span>${title(source)}</span><span>${escape(accounts.get(accountKey(row)) ?? (accountKey(row) ? t('account') : t('unassigned')))}</span>${finite(row.totalTokens) ? `<strong>${number(row.totalTokens)} Token</strong>` : ''}</div>
-        ${mode === 'speed' ? `<span class="m2-record-values">${finite(row.tokensPerSecond) ? `${number(row.tokensPerSecond, 1)} Token/s` : '—'}</span>` : `<span class="m2-record-values">${title('input')} ${number(row.inputTokens)} · ${title('cache')} ${number(row.cachedInputTokens)} · ${title('output')} ${number(row.outputTokens)}</span>`}
-        <span class="m2-record-values">${title('cost')} ${cost(row.estimatedUsd)}${reasonLabel(row.unpricedReason) ? ` (${title(reasonLabel(row.unpricedReason))})` : ''}${finite(row.latencyMs) ? ` · ${title('duration')} ${number(row.latencyMs / 1000, 2)} s` : ''}${mode !== 'speed' && finite(row.tokensPerSecond) ? ` · ${number(row.tokensPerSecond, 1)} Token/s` : ''}</span></li>`;
+        ${mode === 'speed' ? `<span class="m2-record-values">${finite(row.tokensPerSecond) ? `${number(row.tokensPerSecond, 1)} Token/s` : '—'}</span>` : `<span class="m2-record-values">${title('input')} ${recordedNumber(row.inputTokens)} (${title('cache')} ${recordedNumber(row.cachedInputTokens)}) · ${title('output')} ${recordedNumber(row.outputTokens)}</span>`}
+        <span class="m2-record-values">${title('reference')} ${escape(estimatedCost(row.estimatedUsd,row.unpricedReason))}${finite(row.latencyMs) ? ` · ${title('duration')} ${number(row.latencyMs / 1000, 2)} s` : ''}${mode !== 'speed' && finite(row.tokensPerSecond) ? ` · ${number(row.tokensPerSecond, 1)} Token/s` : ''}</span></li>`;
     }).join('')}</ul>${rows.length > page ? `<button type="button" class="m2-secondary" data-action="next-page" data-focus="next-page">${title('moreRows')}</button>` : ''}`;
   }
 
@@ -570,12 +564,15 @@ export function createPanel(root, api) {
       groups.sort(([,a], [,b]) => (b.totalTokens ?? 0) - (a.totalTokens ?? 0));
       body = groups.length ? `<ul class="m2-records">${groups.map(([model, report]) => `<li><div class="m2-record-title"><strong>${escape(model)}</strong><span>${number(report.totalTokens)} Token</span></div><span class="m2-caption">${title('count')} ${number(report.requests)}</span></li>`).join('')}</ul>` : `<p class="m2-caption">${title('noRows')}</p>`;
     } else if (selected === 'reference') {
-      body = `<label class="m2-row-field"><span>${title('time')}</span><select data-filter="priceRange" data-focus="price-range">${selectOptions([['all',t('fullRange')],['current',t('currentRange')]], filters.priceRange)}</select></label><label class="m2-row-field"><span>${title('costMode')}</span><select data-control="cost-mode" data-focus="cost-mode">${selectOptions(choiceKeys(['matchedMode','mixedMode','referenceMode']), costMode)}</select></label>${priceInfo(totals, estimatedRows)}<p class="m2-caption">${title('costHelp')}</p>`;
+      body = `<label class="m2-row-field"><span>${title('time')}</span><select data-filter="priceRange" data-focus="price-range">${selectOptions([['all',t('fullRange')],['current',t('currentRange')]], filters.priceRange)}</select></label><label class="m2-row-field"><span>${title('costMode')}</span><select data-control="cost-mode" data-focus="cost-mode">${selectOptions(choiceKeys(['matchedMode','mixedMode','referenceMode']), costMode)}</select></label>${priceInfo(totals, estimatedRows, true)}<p class="m2-caption">${title('costHelp')}</p>`;
     } else if (selected === 'requests') {
-      body = listRows(filtered);
+      body = `<h3>${title('recentRecords')}</h3>${listRows(filtered)}`;
     } else {
       const ratio = finite(totals.cachedInputTokens) && finite(totals.inputTokens) && totals.inputTokens > 0 ? 100 * totals.cachedInputTokens / totals.inputTokens : null;
-      body = `<dl class="m2-metric-row">${metric('input', number(totals.inputTokens))}${metric('cache', number(totals.cachedInputTokens))}${metric('output', number(totals.outputTokens))}</dl><dl class="m2-detail-list">${detail('cacheRate', pct(ratio))}${detail('threadTotal', number(recorded.totalTokens))}${detail('count', number(totals.requests))}</dl>${totals.requests ? '' : `<p class="m2-caption">${title(rows.length ? 'noRows' : 'noRecorded')}</p>`}${priceInfo(totals)}`;
+      body = `<dl class="m2-metric-row">${metric('input',recordedNumber(totals.inputTokens),`${t('cache')} ${recordedNumber(totals.cachedInputTokens)}`)}${metric('output',recordedNumber(totals.outputTokens))}${metric('count',recordedNumber(totals.requests))}</dl>
+        <dl class="m2-detail-list">${detail('cacheRate', finite(ratio) ? pct(ratio) : t('unreported'))}</dl>
+        ${totals.requests ? '' : `<p class="m2-caption">${title(rows.length ? 'noRows' : 'noRecorded')}</p>`}${priceInfo(totals)}
+        ${snapshot.ledger && ready() ? `<section class="m2-chat-total"><h3>${title('chatTotal')}</h3><dl class="m2-detail-list">${detail('tokens',recordedNumber(recorded.totalTokens))}${detail('reference',estimatedCost(activity().totals?.estimatedUsd,totalRateReason(activity().totals)))}</dl></section>` : ''}`;
     }
     return `<section class="m2-section"><div class="m2-section-heading"><h2>${title('tokens')}</h2>${action('refresh','refresh')}</div>
       <div class="m2-usage-nav"><label><span>${title('ledger')}</span><select data-control="usage-view" data-focus="usage-view">${selectOptions(choiceKeys(['statistics','byModel','reference','requests']), selected)}</select></label>${defaultButton}</div>
@@ -614,6 +611,7 @@ export function createPanel(root, api) {
   const releaseSettings = createReleaseSettings({
     invoke:api.invoke,
     setPrefs:api.setPrefs,
+    onResume:() => api.action('resume-collection'),
     onNavigate: destination => {
       navigate(destination === 'accounts' ? 'quota' : destination);
       const pools = root.querySelector('[data-shared-pools]');
@@ -623,14 +621,22 @@ export function createPanel(root, api) {
   const settingsPage = () => '<div data-release-settings></div>';
 
   function cliPage() {
-    const cwd = cliInfo?.directory ?? activity().cwd;
+    const cwd = cliInfo?.directory;
     const models = [...new Set([cliInfo?.model, activity().model].filter(value => typeof value === 'string' && value.length > 0))];
-    return `<section class="m2-section"><h2>${title('cli')}</h2><p class="m2-caption">${title(!cliInfo ? 'loading' : cliInfo.available ? 'cliDescription' : 'cliMissing')}</p>${cliInfo?.available ? `<p class="m2-caption">${title('cliLogin')}</p>` : ''}
-      <dl class="m2-detail-list">${detail('cwd', cwd)}${detail('version', cliInfo?.version)}</dl>
+    const whyUnavailable = !cliInfo ? 'loading' : !cliInfo.available ? 'cliMissing'
+      : !cwd ? 'cliNeedsChat' : cliInfo.directoryAvailable === false ? 'cliProjectGone' : null;
+    const allowed = !whyUnavailable && !pending;
+    return `<section class="m2-section" data-key="cli-page"><h2>${title('cli')}</h2><p class="m2-caption">${title(whyUnavailable ?? 'cliDescription')}</p>
+      <dl class="m2-detail-list">${detail('cwd',cwd ?? t('unreported'))}${detail('cliSandbox',t('cliReadOnly'))}</dl>
       <label class="m2-row-field"><span>${title('cliModel')}</span><select data-control="cli-model" data-focus="cli-model">${selectOptions([['',t('defaultModel')], ...models.map(value => [value,value])],cliModel)}</select></label>
-      ${cliConfirm ? `<div class="m2-cli-confirm"><code>${escape(`codex${cliModel ? ` --model ${cliModel}` : ''}`)}</code><div class="m2-actions"><button type="button" class="m2-primary" data-action="launch-cli" data-focus="launch-cli" ${pending ? 'disabled' : ''}>${title('confirm')}</button><button type="button" class="m2-secondary" data-action="cancel-cli" data-focus="cancel-cli">${title('cancel')}</button></div></div>` : `<div class="m2-actions"><button type="button" class="m2-primary" data-action="confirm-cli" data-focus="confirm-cli" ${cliInfo?.available && cwd && !pending ? '' : 'disabled'}>${icon('cli')}${title('launch')}</button><button type="button" class="m2-secondary" data-action="model-budget" data-focus="model-budget">${r('modelWindow')}</button></div>`}</section>`;
+      <div class="m2-actions"><button type="button" class="m2-primary" data-action="launch-cli" data-focus="launch-cli"${allowed ? '' : ' disabled'}>${icon('cli')}${title('confirm')}</button><button type="button" class="m2-secondary" data-action="model-budget" data-focus="model-budget">${r('modelWindow')}</button></div>
+      <details class="m2-caption"><summary>${title('version')}</summary><p>${escape(cliInfo?.version ?? t('unreported'))} · ${title('cliLogin')}</p></details></section>`;
   }
 
+  const cliIssues = {
+    'cli-unavailable':'cliSwitched', 'cli-directory-unknown':'cliNeedsChat', 'cli-directory-unavailable':'cliProjectGone',
+    'cli-not-installed':'cliMissing', 'cli-invalid-model':'cliModelInvalid', 'cli-start-failed':'cliPermission',
+  };
   const screens = { context, quota: quotaPage, tokens: usagePage, requests: requestPage, speed: speedPage, history: historyPage, settings: settingsPage, cli: cliPage };
   root.classList.add('m2-panel');
   root.setAttribute('aria-label', 'Codex Context Viewer');
@@ -641,9 +647,9 @@ export function createPanel(root, api) {
       docks:[['workspace','workspace'],['companion','companion'],['browser','open-browser']]};
     const identity = host();
     const viewData = route === 'context'
-      ? [identity.usage, identity.quota, identity.activity?.speed, identity.activity?.totals?.estimatedUsd, pickerOpen ? snapshot.recent : null]
+      ? [identity.usage, identity.quota, identity.activity?.speed, identity.activity?.totals, pickerOpen ? snapshot.recent : null]
       : route === 'quota' ? [identity.quota]
-      : route === 'tokens' || route === 'requests' ? [snapshot.ledger, identity.usage, identity.activity?.pricing, snapshot.ledger ? null : identity.activity]
+      : route === 'tokens' || route === 'requests' ? [snapshot.ledger, snapshot.subscription, identity.usage, identity.activity?.pricing, identity.activity?.totals, snapshot.ledger ? null : identity.activity]
       : route === 'speed' ? [identity.activity?.speed, identity.activity?.speedSamples, identity.activity?.requests, identity.activity?.model]
       : route === 'history' ? [identity.activity?.changes, identity.usage?.sampledAt]
       : route === 'cli' ? [identity.activity?.cwd]
@@ -655,7 +661,7 @@ export function createPanel(root, api) {
     const signature = JSON.stringify([route, locale(), pref(), identity.status, identity.reason, identity.pinTarget, connection().key, viewData,
       snapshot.workbenchEnabled, snapshot.summaryPinned, snapshot.summaryPinned ? [identity.usage, identity.activity?.inflight?.length, identity.activity?.requestCount] : null,
       snapshot.scope?.bound, snapshot.viewerVersion, snapshot.releaseReminder, snapshot.companionNeedsSpace, page, filters, usageView, costMode, cliInfo,
-      cliConfirm, pending, feedback, error, moreOpen, pickerOpen, query, results, selectedChat?.id, searching, searchError, pinMessage,
+      settingsReturn, Boolean(paidDraft), pending, feedback, error, moreOpen, pickerOpen, query, results, selectedChat?.id, searching, searchError, pinMessage,
       companionBlocked, expiry, route === 'quota' || pickerOpen ? minute : null]);
     if (!force && lastSignature === signature) { if(route==='settings') releaseSettings.update(settingsOptions); return; }
     lastSignature = signature;
@@ -664,8 +670,9 @@ export function createPanel(root, api) {
     if (previous && changedRoute) scroll.set(previous.dataset.route, previous.scrollTop);
     const backRoute = route === 'requests' ? 'tokens' : 'context';
     const backLabel = route === 'requests' ? 'usageBack' : 'back';
-    template.innerHTML = `${header()}${summaryStrip()}<div class="m2-panel-scroll" data-key="panel-scroll" data-route="${route}"><div id="m2-pane" role="tabpanel" aria-labelledby="m2-tab-${panelRoute(route).tab}"><div data-key="view-${route}">
-      ${DETAIL_ROUTES.has(route) || route === 'settings' ? `<button class="m2-back" data-route="${backRoute}" data-focus="back" type="button"><span aria-hidden="true">${icon('chevron')}</span>${title(backLabel)}</button>` : ''}
+    const settings = route === 'settings';
+    template.innerHTML = `${header()}${settings ? '' : summaryStrip()}<div class="m2-panel-scroll" data-key="panel-scroll" data-route="${route}"><div id="m2-pane" role="${settings ? 'region' : 'tabpanel'}" aria-labelledby="${settings ? 'panel-title' : 'm2-tab-' + panelRoute(route).tab}"><div data-key="view-${route}">
+      ${DETAIL_ROUTES.has(route) ? `<button class="m2-back" data-route="${backRoute}" data-focus="back" type="button"><span aria-hidden="true">${icon('chevron')}</span>${title(backLabel)}</button>` : ''}
       ${screens[route]()}</div></div></div>
       ${companionBlocked || snapshot.companionNeedsSpace ? `<div class="m2-feedback" data-key="companion-feedback" role="status"><span>${title('openFullFallback')}</span>${dockButton('workspaceHome','workspace')}</div>` : ''}
       ${feedback || pending === 'refresh' ? `<div class="m2-feedback ${error ? 'is-error' : ''}" data-key="feedback" role="status">${title(feedback || 'refreshing')}<button type="button" data-action="dismiss-feedback" data-focus="dismiss-feedback" aria-label="${title('close')}">${icon('close')}</button></div>` : ''}
@@ -697,8 +704,8 @@ export function createPanel(root, api) {
       if (result === false || result?.launched === false) throw new Error(failure);
       onSuccess?.(result);
       feedback = success;
-    } catch {
-      feedback = failure;
+    } catch (issue) {
+      feedback = kind === 'cli' ? cliIssues[String(issue?.message ?? issue)] ?? failure : failure;
       error = true;
     } finally {
       pending = '';
@@ -720,12 +727,13 @@ export function createPanel(root, api) {
   function navigate(destination) {
     const next = panelRoute(destination).route;
     if (next !== route) {
+      if (next === 'settings') settingsReturn = route;
+      paidDraft = null;
       feedback = '';
       pinMessage = '';
       moreOpen = false;
       pages.set(route,page);
       page = pages.get(next) ?? TABLE_PAGE;
-      cliConfirm = false;
     }
     route = next;
     if (destination === 'cache') usageView = 'statistics';
@@ -836,6 +844,7 @@ export function createPanel(root, api) {
   }
 
   root.addEventListener('input', event => {
+    if (event.target.form?.dataset.form === 'subscription' && paidDraft) paidDraft[event.target.name] = event.target.value;
     if (event.target.id === 'm2-deep-link') link = event.target.value;
     if (event.target.id === 'm2-chat-search') {
       query = event.target.value;
@@ -853,6 +862,16 @@ export function createPanel(root, api) {
     if (event.target.dataset.form === 'pin') {
       event.preventDefault();
       void pinInput(link);
+    }
+    if (event.target.dataset.form === 'subscription') {
+      event.preventDefault();
+      const values = new FormData(event.target);
+      const subscription = {method:'direct',region:'',cycle:'month',expiry:'',note:'',...(snapshot.subscription ?? {}),
+        amount:Number(values.get('amount')),currency:String(values.get('currency')).toUpperCase()};
+      void perform('payment','release_action',{action:'save-subscription',payload:{subscription}},'updated','failed',result=>{
+        paidDraft = null;
+        snapshot = {...snapshot,subscription:result?.subscription ?? subscription};
+      });
     }
   });
   root.addEventListener('change', event => {
@@ -918,7 +937,8 @@ export function createPanel(root, api) {
       return;
     }
     if (command === 'close-panel') { try { await api.action('close-panel'); } catch { speak('failed', true); } return; }
-    if (command === 'settings') { navigate('settings'); return; }
+    if (command === 'settings') { navigate('settings'); root.querySelector('#panel-title')?.focus(); return; }
+    if (command === 'settings-back') { navigate(settingsReturn); root.querySelector('[data-action=settings]')?.focus(); return; }
     if (['about','connection','model-budget'].includes(command)) {
       navigate('settings');
       releaseSettings.pick({about:'updates',connection:'local','model-budget':'context'}[command]);
@@ -936,10 +956,17 @@ export function createPanel(root, api) {
     }
     if (command === 'show-link') { link ??= ''; paint(true); root.querySelector('#m2-deep-link')?.focus(); }
     if (command === 'next-page') { page += TABLE_PAGE; paint(true); }
+    if (command === 'edit-paid' || command === 'cancel-paid') {
+      paidDraft = command === 'edit-paid' ? {...snapshot.subscription} : null;
+      paint(true);
+      root.querySelector(paidDraft ? '[data-focus=paid-amount]' : '[data-action=edit-paid]')?.focus();
+      return;
+    }
     if (command === 'save-usage') await changePrefs({ usageView: { statistics:'tokens', byModel:'models', reference:'cost', requests:'requests' }[usageView] ?? pref().usageView ?? 'tokens' }, 'defaultSaved');
     if (command === 'dismiss-feedback') { feedback = ''; paint(true); }
-    if (command === 'confirm-cli' || command === 'cancel-cli') { cliConfirm = command === 'confirm-cli'; paint(true); }
-    if (command === 'launch-cli') await perform('cli','gate_cli_launch',{ directory: cliInfo?.directory ?? activity().cwd, model: cliModel || null },'launched','cliFailed',() => { cliConfirm = false; });
+    if (command === 'launch-cli' && cliInfo?.available && cliInfo.directory && cliInfo.directoryAvailable !== false) {
+      await perform('cli','gate_cli_launch',{ directory:cliInfo.directory, model:cliModel || null, sandbox:'read-only' },'launched','cliFailed');
+    }
   });
   root.addEventListener('keydown', event => {
     const tab = event.target.closest?.('[role="tab"]');
@@ -961,7 +988,6 @@ export function createPanel(root, api) {
       finishPin();
       if (route === 'cli' && cliIdentity !== host().bindingGeneration) {
         cliInfo = undefined;
-        cliConfirm = false;
         void fetchCli();
       }
       paint();
@@ -978,9 +1004,9 @@ export function createPanel(root, api) {
         root.querySelector('[data-action="toggle-more"]')?.focus();
         return true;
       }
-      if (!cliConfirm && !feedback && !(route === 'context' && link !== null)) return false;
-      if (!cliConfirm && !feedback && route === 'context') link = null;
-      cliConfirm = false;
+      if (route === 'settings') { navigate(settingsReturn); root.querySelector('[data-action=settings]')?.focus(); return true; }
+      if (!feedback && !(route === 'context' && link !== null)) return false;
+      if (!feedback && route === 'context') link = null;
       feedback = '';
       paint(true);
       return true;

@@ -1,6 +1,6 @@
 import { icon } from "./surfaces.mjs";
 import { connectionStatus } from "./connection.mjs";
-import { quotaWindow } from "./quotas.mjs";
+import { patchChildren } from "./live-dom.mjs";
 import { tr } from "./workbench-labels.mjs";
 import { builtins, builtinLayout, moveItem, normalizeLayout, selectLayout, withPreset } from "./workbench-layout.mjs";
 import { escape, eventDrawer, formatters, historyDrawer, renderCard } from "./workbench-cards.mjs";
@@ -16,6 +16,19 @@ const routeIds = ["context","analytics","speed","quota","insights","settings"];
 const dedicated = new Set(["analytics","speed","quota","insights"]);
 const routeMap = {workbench:"context", overview:"context", diagnostics:"context", history:"context", turns:"context","turn-detail":"context", tokens:"analytics", usage:"analytics", requests:"analytics", cache:"analytics", models:"quota"};
 const iconNames = {context:"context",analytics:"tokens",speed:"speed",quota:"quota",insights:"history",returnHost:"chevron",companion:"context",workspace:"maximize",copy:"pin",collapse:"minimize",expand:"maximize",compactView:"context",more:"more",layout:"settings",settings:"settings",close:"close",browser:"external",refresh:"refresh",history:"history"};
+const workspaceCopy = {
+  dailyMode:["日常","日常","Daily"], debugMode:["排障","排障","Debug"], customMode:["自定义","自訂","Custom"],
+  returnOverview:["返回总览","返回總覽","Back to overview"], temporaryModule:["临时查看","暫時檢視","Temporary view"],
+  layoutMode:["工作台布局","工作台配置","Workbench layout"], sideChat:["会话","對話","Chat"],
+  sideTrend:["趋势","趨勢","Trend"], sideRequests:["请求","請求","Requests"], sideMore:["更多页面","更多頁面","More pages"],
+  archivePreview:["会话预览","對話預覽","Chat preview"], archiveInfo:["这份预览与当前窗口的会话跟随独立。","這份預覽與目前視窗的對話跟隨獨立。","This preview is separate from the chat followed by the current window."],
+  archiveLoading:["正在打开预览","正在開啟預覽","Opening preview"], archiveMissing:["这条会话暂时无法预览","這則對話暫時無法預覽","This chat cannot be previewed right now"],
+  archivePin:["固定到当前窗口","固定到目前視窗","Pin to current window"], localTokens:["本会话累计 Token","本對話累計 Token","Session tokens"],
+  lastActive:["最近活动","最近活動","Last active"], cacheIncluded:["缓存（输入的一部分）","快取（輸入的一部分）","Cached input"],
+  archiveEstimate:["API 参考估算","API 參考估算","API estimate"],
+};
+const template = document.createElement("template");
+const knownThread = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let snapshot = {};
 let view = { filters:{}, analytics:{}, selectedTurn:null, scroll:{} };
@@ -24,7 +37,12 @@ let nativeRoute = "context";
 let layout = normalizeLayout();
 let draft = null;
 let prompt = null;
-let reveal = null;
+let temporaryModule = null;
+let jumpOrigin;
+let layoutOrigin;
+let drawerTrail = [];
+let archivePreview = null;
+let archiveSequence = 0;
 let banner = "";
 let companionBlocked = false;
 let dragId = "";
@@ -37,12 +55,14 @@ let localChangeUntil = 0;
 let saveTimeout;
 let notifyTimeout;
 let snapshotEpoch = 0;
-let abortAnalytics;
+let analyticsController;
+let analyticsMount;
 let settingsMode = settings.surface === "companion" ? "companion" : "workspace";
 const mode = () => snapshot.mode === "companion" || settingsMode === "companion" ? "companion" : "workspace";
 const routeId = value => routeIds.includes(value) ? value : (routeMap[value] ?? "context");
 const locale = () => ["zh-CN","zh-TW","en"].includes(snapshot.preferences?.locale) ? snapshot.preferences.locale : "zh-CN";
-const t = key => key === 'settings' ? releaseLabel(locale(),key) : tr(locale(),key);
+const t = key => workspaceCopy[key]?.[locale() === "en" ? 2 : locale() === "zh-TW" ? 1 : 0]
+  ?? (key === 'settings' ? releaseLabel(locale(),key) : tr(locale(),key));
 const r = key => escape(releaseLabel(locale(),key));
 const scope = () => snapshot.scope ?? {};
 const identity = () => snapshot.identity ?? {};
@@ -75,7 +95,11 @@ function scopeMarkup() {
   return `<button type="button" class="wb-scope wb-scope-action" data-action="connection" aria-label="${r('status')} · ${escape(status.label)}"><span class="wb-scope-dot ${dot}"></span><span><strong>${escape(status.label)}</strong></span></button>`;
 }
 function navigation() {
-  return `<nav class="wb-nav" aria-label="${escape(t("context"))}">${routeIds.map(id => `<button type="button" data-action="navigate" data-value="${id}" ${route === id ? 'aria-current="page"' : ""}>${icon(iconNames[id])}<span>${escape(t(id))}</span></button>`).join("")}</nav>`;
+  const link = id => `<button type="button" data-action="navigate" data-value="${id}" ${route === id ? 'aria-current="page"' : ""}>${icon(iconNames[id])}<span>${escape(t(id))}</span></button>`;
+  const short = mode() === "companion";
+  return `<nav class="wb-nav" aria-label="${escape(t("context"))}">${short
+    ? `${actionButton("side-chat","sideChat",{icon:"context",state:nativeRoute === "context"})}${actionButton("side-requests","sideRequests",{icon:"requests",state:nativeRoute === "requests"})}${actionButton("side-trend","sideTrend",{icon:"history"})}<details class="wb-side-routes"><summary>${icon("more")}<span>${escape(t("sideMore"))}</span></summary><div class="wb-menu-pop">${routeIds.slice(1).map(link).join("")}</div></details>`
+    : routeIds.map(link).join("")}</nav>`;
 }
 function header() {
   const companion = mode() === "companion";
@@ -93,12 +117,14 @@ function header() {
       ${actionButton("toggle-summary",snapshot.summaryPinned ? "unpinSummary" : "pinSummary",{icon:"pin",state:Boolean(snapshot.summaryPinned),disabled:!realScope() && !snapshot.summaryPinned})}
       ${actionButton("copy-link","copy",{disabled:!realScope()})}
       ${actionButton("open-browser","browser")}
-      <p>${escape(t("browserBoundary"))}</p>
     </div></details></div></header>`;
 }
 function title() {
-  return `<div class="wb-title"><div><h1 tabindex="-1">${escape(t(route))}</h1>${scopeMarkup()}</div><div class="wb-actions wb-page-actions">
-    ${route === "context" ? actionButton("layout","layout") + actionButton("history","history") : ""}
+  return `<div class="wb-title" data-key="workbench-title"><div><h1 tabindex="-1">${escape(t(route))}</h1>${scopeMarkup()}</div><div class="wb-actions wb-page-actions">
+    ${route === "context" ? `<div class="wb-layout-modes" role="group" aria-label="${escape(t("layoutMode"))}">
+      ${actionButton("quick-layout","dailyMode",{value:"overview",state:layout.active === "overview"})}
+      ${actionButton("quick-layout","debugMode",{value:"debug",state:layout.active === "debug"})}
+      ${actionButton("layout","customMode",{aria:t("layout")})}</div>${actionButton("history","history")}` : ""}
     ${actionButton("refresh","refresh",{klass:"wb-icon-only",aria:t("refresh")})}
   </div></div>`;
 }
@@ -108,9 +134,11 @@ function tiles() {
     return `<section class="wb-missing"><h2>${escape(loading ? t("loading") : status.label)}</h2>${status.action ? `<button type="button" class="wb-primary" data-action="recover-${status.action}">${escape(status.actionLabel)}</button>` : ""}</section>`;
   }
   const f = formatters(locale());
-  const content = layout.order.filter(item => item.visible).map(item => `<article class="wb-card wb-span-${item.span}" data-module="${item.id}" id="wb-module-${item.id}" tabindex="-1">
-    <header><h2>${escape(t(item.id))}</h2>${["overview","trend"].includes(item.id) ? actionButton("history","history",{klass:"wb-icon-only",aria:t("history")}) : item.id === "technical" ? actionButton("refresh","refresh",{klass:"wb-icon-only",aria:t("refresh")}) : ""}</header>
-    ${renderCard(item.id,{snapshot,filters:view.filters,t,f})}
+  const content = layout.order.filter(item => item.visible || item.id === temporaryModule).map(item => `<article class="wb-card wb-span-${item.visible ? item.span : 3}" data-module="${item.id}" id="wb-module-${item.id}" tabindex="-1">
+    <header><div><h2>${escape(t(item.id))}</h2>${!item.visible ? `<small class="wb-temporary">${escape(t("temporaryModule"))}</small>` : ""}</div>
+    <div class="wb-card-actions">${jumpOrigin?.target === item.id && item.id !== "overview" ? actionButton("return-overview","returnOverview") : ""}
+    ${["overview","trend"].includes(item.id) ? actionButton("history","history",{klass:"wb-icon-only",aria:t("history")}) : item.id === "technical" ? actionButton("connection","settings",{klass:"wb-icon-only",aria:r("status")}) : ""}</div></header>
+    <div data-key="card-body">${renderCard(item.id,{snapshot,filters:view.filters,t,f})}</div>
   </article>`).join("");
   return `<div class="wb-grid">${content || `<p class="wb-empty">${escape(t("noRows"))}</p>`}</div>`;
 }
@@ -141,21 +169,38 @@ function presetEditor(item,index,list) {
 }
 function layoutDrawer() {
   const preview = draft.order.filter(item => item.visible).map(item => `<span class="wb-span-${item.span}">${escape(t(item.id))}</span>`).join("");
-  const announced = reveal ? `<div role="status" class="wb-reveal"><strong>${escape(t("hiddenModule"))} · ${escape(t(reveal.target))}</strong>${actionButton("reveal","enable")}</div>` : "";
-  return `${announced}<h3>${escape(t("builtins"))}</h3><div class="wb-presets">${builtins.map(id => `<button type="button" data-action="preset" data-value="${id}" aria-pressed="${draft.active === id}">${escape(t(id))}</button>`).join("")}</div>
-    <h3>${escape(t("personal"))}</h3>${draft.personal.map(presetEditor).join("")}
-    ${actionButton("ask-create","addPreset",{disabled:draft.personal.length>=16})}
+  return `<h3>${escape(t("builtins"))}</h3><div class="wb-presets">${builtins.map(id => `<button type="button" data-action="preset" data-value="${id}" aria-pressed="${draft.active === id}">${escape(t(id))}</button>`).join("")}</div>
+    <h3>${escape(t("personal"))}</h3>${draft.personal.map(presetEditor).join("")}${actionButton("ask-create","addPreset",{disabled:draft.personal.length>=16})}
     <h3>${escape(t("layoutPreview"))}</h3><div class="wb-layout-preview">${preview || "—"}</div>
-    <div class="wb-edit-list">${draft.order.map(editor).join("")}</div>
-    <div class="wb-drawer-actions">${actionButton("reset","reset")}${actionButton("apply-layout","apply",{klass:"wb-primary"})}</div>`;
+    <div class="wb-edit-list">${draft.order.map(editor).join("")}</div>`;
+}
+function archiveDrawer(f) {
+  const entry = archivePreview?.data;
+  if (!entry) return `<p class="wb-empty" role="status">${escape(t(archivePreview?.failed ? "archiveMissing" : "archiveLoading"))}</p>`;
+  const totals = entry.totals ?? {};
+  const archivedMetrics = [
+    ["localTokens",f.num(totals.totalTokens)], ["input",f.num(totals.inputTokens)], ["cacheIncluded",f.num(totals.cachedInputTokens)],
+    ["output",f.num(totals.outputTokens)], ["archiveEstimate",f.money(totals.estimatedUsd)],
+  ].filter(([,value]) => value !== "—");
+  return `<section class="wb-archive"><h3>${escape(entry.project ?? entry.label ?? t("archivePreview"))}</h3>
+    ${entry.preview ? `<p>${escape(entry.preview)}</p>` : ""}
+    <p class="wb-empty">${escape(t("archiveInfo"))}</p>
+    <dl class="wb-definitions"><div><dt>${escape(t("model"))}</dt><dd>${escape(entry.model ?? t("unknown"))}</dd></div>
+    <div><dt>${escape(t("lastActive"))}</dt><dd>${escape(f.time(entry.sampledAt))}</dd></div>
+    ${archivedMetrics.map(([label,value]) => `<div><dt>${escape(t(label))}</dt><dd>${escape(value)}</dd></div>`).join("")}</dl>
+    ${actionButton("pin-archive","archivePin",{icon:"pin",value:archivePreview.id})}</section>`;
 }
 function drawer() {
-  const name = draft ? "layout" : view.filters.drawer === "history" ? "history" : view.filters.drawer === "event" ? "details" : null;
+  const name = draft ? "layout" : archivePreview ? "archivePreview"
+    : view.filters.drawer === "history" ? "history" : view.filters.drawer === "event" ? "details" : null;
   if (!name) return "";
   const f = formatters(locale());
-  const body = draft ? layoutDrawer() : name === "history" ? historyDrawer(realScope() ? snapshot : {},view,t,f) : eventDrawer(realScope() ? snapshot : {},view.filters.eventKey,t,f);
-  return `<div class="wb-drawer-backdrop" data-action="close-drawer"></div><aside class="wb-drawer" role="dialog" aria-modal="true" aria-labelledby="wb-drawer-title">
-  <header><h2 tabindex="-1" id="wb-drawer-title">${escape(t(name))}</h2>${actionButton("close-drawer","close",{klass:"wb-icon-only",aria:t("close")})}</header><div class="wb-drawer-inner">${body}</div></aside>`;
+  const detail = realScope() ? snapshot : {};
+  const body = draft ? layoutDrawer() : archivePreview ? archiveDrawer(f)
+    : name === "history" ? historyDrawer(detail,view,t,f) : eventDrawer(detail,view.filters.eventKey,t,f);
+  return `<div class="wb-drawer-backdrop" data-action="close-drawer" data-key="drawer-backdrop"></div><aside class="wb-drawer" data-key="drawer-${name}" role="dialog" aria-modal="true" aria-labelledby="wb-drawer-title">
+  <header><h2 tabindex="-1" id="wb-drawer-title">${escape(t(name))}</h2>${actionButton("close-drawer","close",{klass:"wb-icon-only",aria:t("close")})}</header><div class="wb-drawer-inner">${body}</div>
+  ${draft ? `<footer class="wb-drawer-actions">${actionButton("reset","reset")}${actionButton("apply-layout","apply",{klass:"wb-primary"})}</footer>` : ""}</aside>`;
 }
 function renderPrompt() {
   if (!prompt) return "";
@@ -171,58 +216,56 @@ function renderPrompt() {
 
 function draw(force=false) {
   setTheme();
-  const data = dedicated.has(route) ? snapshot.analytics : [identity(),snapshot.diagnostics];
-  const settingsOptions = {locale:locale(),preferences:snapshot.preferences,snapshot,docks:[['floating','compact'],[mode()==='companion'?'workspace':'companion',mode()==='companion'?'workspace':'companion'],['browser','open-browser']]};
-  const now = Date.now();
-  const quotaStates = route === "quota" ? (data?.quotaAccounts ?? []).map(account =>
-    (account.windows ?? []).map(window => quotaWindow(window,account.sampledAt,now).state)) : null;
-  const stamp = JSON.stringify([mode(),route,nativeRoute,scope(),snapshot.expanded,snapshot.companionNeedsSpace,snapshot.summaryPinned,quotaStates,locale(),loading,realScope(),connectionStatus(snapshot,locale()).key,data,snapshot.analyticsSettings,snapshot.viewerVersion,snapshot.preferences,view,layout,draft,banner,companionBlocked,prompt]);
-  if (!force && signature === stamp) { if(route==='settings') releaseSettings.update(settingsOptions); return; }
+  const dedicatedPage = dedicated.has(route);
+  const settingsOptions = {locale:locale(),preferences:snapshot.preferences,snapshot,
+    docks:[['floating','compact'],[mode()==='companion'?'workspace':'companion',mode()==='companion'?'workspace':'companion'],['browser','open-browser']]};
+  const stamp = JSON.stringify([mode(),route,nativeRoute,scope(),snapshot.expanded,snapshot.companionNeedsSpace,
+    snapshot.summaryPinned,locale(),loading,connectionStatus(snapshot,locale()).key,identity(),snapshot.diagnostics,
+    snapshot.analyticsSettings,snapshot.viewerVersion,snapshot.preferences,view.filters,view.selectedTurn,layout,draft,
+    banner,companionBlocked,prompt,temporaryModule,jumpOrigin?.target,archivePreview]);
+  if (!force && signature === stamp) {
+    if (route === "settings") releaseSettings.update(settingsOptions);
+    return;
+  }
   signature = stamp;
-  const position = app.querySelector(".wb-scroll")?.scrollTop ?? view.scroll?.[route] ?? 0;
-  const drawerPosition = app.querySelector(".wb-drawer-inner")?.scrollTop ?? 0;
-  const active = app.contains(document.activeElement) ? document.activeElement : null;
-  const selection = active?.matches("input[type=search], input[type=text], textarea") ? [active.selectionStart,active.selectionEnd] : null;
-  const focusShape = active ? Array.from(active.attributes).filter(attr => /^(data-|id$|name$)/.test(attr.name)) : [];
-  const open = new Set([...app.querySelectorAll("details.wb-tree-node[open]")].map(node => node.dataset.treeKey));
-  const menuOpen = app.querySelector(".wb-menu")?.open;
-  abortAnalytics?.();
   const collapsed = snapshot.expanded === false;
+  const mountKey = `analytics-${route}-${locale()}-${mode()}`;
   app.className = "wb-root wb-" + mode() + (collapsed ? " wb-collapsed" : "");
-  app.innerHTML = `${header()}<div class="wb-body" ${collapsed ? "hidden" : ""}><aside class="wb-sidebar">${navigation()}</aside>
-    <main class="wb-scroll"><div class="wb-content">${title()}${companionBlocked ? `<div class="wb-reveal" role="status"><span>${escape(t("companionFull"))}</span>${mode() === "companion" ? actionButton("workspace","workspace") : actionButton("dismiss-companion","close")}</div>` : ""}<div class="wb-content-body">${dedicated.has(route) ? `${detailHandoff()}<div class="wb-analytics-mount"></div>` : route === 'settings' ? '<div class="wb-settings-mount"></div>' : tiles()}</div></div></main>
-    </div>${collapsed ? "" : `${drawer()}${renderPrompt()}`}<div class="wb-toast" role="status" ${banner ? "" : "hidden"}>${escape(banner)}</div>`;
-  const menu = app.querySelector(".wb-menu");
-  if (menuOpen && !force && menu) menu.open = true;
-  for (const section of app.querySelectorAll("details.wb-tree-node")) { if (open.has(section.dataset.treeKey)) section.open = true; }
+  template.innerHTML = `${header()}<div class="wb-body" data-key="workbench-body" ${collapsed ? "hidden" : ""}><aside class="wb-sidebar">${navigation()}</aside>
+    <main class="wb-scroll" data-key="workbench-scroll"><div class="wb-content">${title()}
+    ${companionBlocked ? `<div class="wb-reveal" data-key="companion-banner" role="status"><span>${escape(t("companionFull"))}</span>${mode() === "companion" ? actionButton("workspace","workspace") : actionButton("dismiss-companion","close")}</div>` : ""}
+    <div class="wb-content-body" data-key="route-${route}">${collapsed ? "" : dedicatedPage
+      ? `${detailHandoff()}<div class="wb-analytics-mount" data-live-mount data-key="${mountKey}"></div>`
+      : route === "settings" ? '<div class="wb-settings-mount" data-live-mount data-key="settings"></div>' : tiles()}</div></div></main>
+    </div>${collapsed ? "" : `${drawer()}${renderPrompt()}`}<div class="wb-toast" data-key="workbench-toast" role="status" ${banner ? "" : "hidden"}>${escape(banner)}</div>`;
+  patchChildren(app,template.content);
   const dialog = app.querySelector("dialog");
-  if (dialog) {
+  if (dialog && !dialog.open) {
     dialog.showModal();
     dialog.addEventListener("cancel",event => { event.preventDefault(); prompt=null; draw(true); });
   }
-  if (dedicated.has(route) && !collapsed) {
-    abortAnalytics = mountAnalytics(app.querySelector(".wb-analytics-mount"),{
-      route,data:snapshot.analytics,settings:snapshot.analyticsSettings,locale:locale(),state:view.analytics[route] ?? {},
-      onState:state => { view.analytics[route] = state; saveSoon(); },
-      onOpenThread:threadId => { void openThread(threadId); },
+  const mounted = app.querySelector(".wb-analytics-mount") ?? undefined;
+  if (mounted !== analyticsMount) {
+    analyticsController?.dispose?.();
+    analyticsMount = mounted;
+    const section = route;
+    analyticsController = mounted && mountAnalytics(mounted,{
+      route:section,data:snapshot.analytics,settings:snapshot.analyticsSettings,locale:locale(),state:view.analytics[section] ?? {},
+      onRequest:query => native("gate_m3_analytics",{query}),
+      onState:state => { view.analytics[section] = state; saveSoon(); },
+      onPreviewThread:(threadId,origin) => previewThread(threadId,origin),
+      onPinThread:threadId => pinThread(threadId),
       onSettings:value => invokeAction("analytics-settings",{state:value}).then(result => { void poll(); return result; }),
       onExport:csv => invokeAction("export-speed",{state:{csv}}),
       onRefresh:() => invokeAction("refresh").then(poll),
     });
-    if (typeof abortAnalytics !== "function") abortAnalytics = null;
+  } else if (mounted) {
+    analyticsController?.update?.({data:snapshot.analytics,settings:snapshot.analyticsSettings});
   }
-  if (route === 'settings' && !collapsed) {
-    app.querySelector('.wb-settings-mount').append(releaseSettings.node);
+  const settingsMount = app.querySelector(".wb-settings-mount");
+  if (settingsMount) {
+    if (releaseSettings.node.parentNode !== settingsMount) settingsMount.append(releaseSettings.node);
     releaseSettings.update(settingsOptions);
-  }
-  app.querySelector(".wb-scroll").scrollTop = position;
-  const content = app.querySelector(".wb-drawer-inner");
-  if (content) content.scrollTop = drawerPosition;
-  if (focusShape.length) {
-    const next = [...app.querySelectorAll("input,select,button,textarea,[tabindex]")].find(item =>
-      focusShape.every(attr => item.getAttribute(attr.name) === attr.value));
-    next?.focus({preventScroll:true});
-    if (next && selection?.[0] != null && typeof next.setSelectionRange === "function") next.setSelectionRange(...selection);
   }
 }
 
@@ -252,9 +295,12 @@ async function saveLayout(next) {
     const result = await invokeAction("save-layout",{state:next});
     if (result?.ok === false) throw new Error("layout");
     layout = normalizeLayout(result?.layout ?? next);
+    const wasEditing = Boolean(draft);
     draft = null;
-    reveal = null;
+    temporaryModule = null;
+    jumpOrigin = null;
     draw(true);
+    if (wasEditing) restoreFocus(layoutOrigin);
     return true;
   } catch { inform("unavailable"); return false; }
 }
@@ -263,6 +309,10 @@ function routeChanged(next,raw=next) {
   if (next !== route) {
     view.scroll = activeScroll();
     route = next;
+    archivePreview = null;
+    archiveSequence++;
+    drawerTrail = [];
+    delete view.filters.drawer;
     draw(true);
     app.querySelector(".wb-scroll").scrollTop = view.scroll[route] ?? 0;
   }
@@ -273,12 +323,66 @@ function routeChanged(next,raw=next) {
 async function navigate(next) {
   const raw = next;
   localChangeUntil = Date.now()+1200;
-  await invokeAction("navigate",{route:raw,state:transferable()}).then(() => routeChanged(routeId(next),raw)).catch(() => inform("unavailable"));
-}
-async function openThread(threadId) {
-  if (typeof threadId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(threadId)) return;
   try {
-    await invokeAction("open-thread",{route:"context",state:{threadId}});
+    await invokeAction("navigate",{route:raw,state:transferable()});
+    routeChanged(routeId(next),raw);
+    return true;
+  } catch {
+    inform("unavailable");
+    return false;
+  }
+}
+function focusReference(element) {
+  if (!element) return null;
+  const container = element.closest(".wb-card,.wb-drawer,.wb-title,.wb-analytics-mount") ?? app;
+  const keys = [...element.attributes].filter(({name}) => name === "id" || name.startsWith("data-") || name === "name");
+  return {element,container,keys,tag:element.localName};
+}
+function restoreFocus(reference) {
+  if (!reference) return false;
+  let next = reference.element.isConnected ? reference.element : null;
+  if (!next && reference.container.isConnected && reference.keys.length) {
+    next = [...reference.container.querySelectorAll(reference.tag)].find(item =>
+      reference.keys.every(({name,value}) => item.getAttribute(name) === value));
+  }
+  if (!next) return false;
+  next.focus({preventScroll:true});
+  return true;
+}
+function showDrawer(name,origin,eventKey) {
+  const prior = view.filters.drawer;
+  drawerTrail.push({origin:focusReference(origin),prior:prior === name ? null : prior,eventKey:view.filters.eventKey,
+    scroll:app.querySelector(".wb-drawer-inner")?.scrollTop ?? 0});
+  view.filters.drawer = name;
+  if (eventKey !== undefined) view.filters.eventKey = eventKey;
+  draw(true);
+  const panel = app.querySelector(".wb-drawer-inner");
+  if (panel) panel.scrollTop = 0;
+  app.querySelector("#wb-drawer-title")?.focus();
+  saveSoon();
+}
+async function previewThread(threadId,origin) {
+  if (!knownThread.test(String(threadId))) return;
+  const reference = focusReference(origin ?? document.activeElement);
+  const request = ++archiveSequence;
+  archivePreview = {id:threadId};
+  drawerTrail.push({origin:reference,prior:view.filters.drawer,eventKey:view.filters.eventKey});
+  draw(true);
+  app.querySelector("#wb-drawer-title")?.focus();
+  try {
+    const data = await native("gate_m3_archive_preview",{threadId});
+    if (request === archiveSequence) archivePreview = data ? {id:threadId,data} : {id:threadId,failed:true};
+  } catch {
+    if (request === archiveSequence) archivePreview = {id:threadId,failed:true};
+  }
+  if (request === archiveSequence) draw();
+}
+async function pinThread(threadId) {
+  if (!knownThread.test(String(threadId))) return;
+  try {
+    await invokeAction("pin-archive",{route:"context",state:{threadId}});
+    archivePreview = null;
+    drawerTrail = [];
     routeChanged("context");
     await poll();
   } catch { inform("unavailable"); }
@@ -286,31 +390,62 @@ async function openThread(threadId) {
 function focusModule(target) {
   const element = document.getElementById("wb-module-"+target);
   if (!element) return;
-  element.scrollIntoView({behavior:matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth",block:"start"});
+  const reduced = snapshot.reducedMotion || matchMedia("(prefers-reduced-motion: reduce)").matches;
+  element.scrollIntoView({behavior:reduced ? "instant" : "smooth",block:"start"});
   element.focus({preventScroll:true});
-  element.classList.remove("is-highlighted");
-  void element.offsetWidth;
-  element.classList.add("is-highlighted");
-  element.addEventListener("animationend",() => element.classList.remove("is-highlighted"),{once:true});
-}
-function jump(key,target) {
-  if (!layout.order.some(row => row.id === target && row.visible)) {
-    draft = normalizeLayout(layout); reveal = {key,target}; draw(true); app.querySelector("#wb-drawer-title")?.focus(); return;
+  if (!reduced) {
+    element.classList.remove("is-highlighted");
+    void element.offsetWidth;
+    element.classList.add("is-highlighted");
+    element.addEventListener("animationend",() => element.classList.remove("is-highlighted"),{once:true});
   }
+}
+function jump(key,target,origin) {
+  const module = layout.order.find(row => row.id === target);
+  if (!module) return;
+  if (origin?.closest('.wb-drawer')) { delete view.filters.drawer; delete view.filters.eventKey; drawerTrail = []; }
+  if (target !== "overview") {
+    const overviewTrigger = origin?.closest("#wb-module-overview");
+    jumpOrigin = {target,reference:overviewTrigger ? focusReference(origin) : jumpOrigin?.reference};
+  }
+  temporaryModule = module.visible ? null : target;
   if (key === "user" || key === "tools") {
-    view.filters.anatomyCategory = key === "tools" ? "tool" : "user"; view.filters.anatomyPage = 0;
-    view.filters.anatomyView = "tree"; view.filters.anatomySearch = "";
+    view.filters.anatomyCategory = key === "tools" ? "tool" : "user";
+    view.filters.anatomyPage = 0;
+    view.filters.anatomyView = "tree";
+    view.filters.anatomySearch = "";
   }
   if (key === "files") { view.filters.fileKind = ""; view.filters.fileSearch = ""; view.filters.filePage = 0; }
   if (key === "commands") { view.filters.commandStatus = ""; view.filters.commandSearch = ""; view.filters.commandPage = 0; }
-  draw(true); focusModule(target); saveSoon();
+  if (target === "trend") view.filters.trendTurn = key?.startsWith("turn:") ? key.slice(5) : null;
+  draw(true);
+  if (["user","tools"].includes(key)) {
+    const tree = app.querySelector(`#wb-module-anatomy details[data-tree-key="${view.filters.anatomyCategory}"]`);
+    if (tree) tree.open = true;
+  }
+  focusModule(target);
+  saveSoon();
+}
+function returnOverview() {
+  const reference = jumpOrigin?.reference;
+  temporaryModule = layout.order.some(row=>row.id === "overview" && row.visible) ? null : "overview";
+  jumpOrigin = null;
+  draw(true);
+  focusModule("overview");
+  restoreFocus(reference);
 }
 function closeDrawer() {
-  if (prompt) {prompt=null; draw(true); return;}
-  if (draft) {draft=null; reveal=null; draw(true); app.querySelector('[data-action="layout"]')?.focus(); return;}
-  delete view.filters.drawer;
-  draw(true); saveSoon();
-  app.querySelector('[data-action="history"]')?.focus();
+  if (prompt) { prompt=null; draw(true); return; }
+  if (draft) { draft=null; draw(true); restoreFocus(layoutOrigin); return; }
+  if (archivePreview) { archivePreview=null; archiveSequence++; }
+  const trail = drawerTrail.pop();
+  if (trail?.prior) { view.filters.drawer = trail.prior; view.filters.eventKey = trail.eventKey; }
+  else { delete view.filters.drawer; delete view.filters.eventKey; }
+  draw(true);
+  const panel = app.querySelector(".wb-drawer-inner");
+  if (panel) panel.scrollTop = trail?.scroll ?? 0;
+  if (!restoreFocus(trail?.origin)) app.querySelector('.wb-page-actions [data-action="history"],.wb-title h1')?.focus();
+  saveSoon();
 }
 
 app.addEventListener("click", async event => {
@@ -318,22 +453,38 @@ app.addEventListener("click", async event => {
   if (!element || element.closest(".wb-analytics-mount")) return;
   const {action,value,target,filterKey} = element.dataset;
   switch(action) {
-    case "navigate": await navigate(value); break;
+    case "navigate":
+      if (element.closest(".wb-side-routes")) element.closest(".wb-side-routes").open = false;
+      await navigate(value); break;
+    case "side-chat": if (await navigate("context")) returnOverview(); break;
+    case "side-requests": await navigate("requests"); break;
+    case "side-trend": if (await navigate("context")) jump("", "trend",element); break;
+    case "quick-layout":
+      if (["overview","debug"].includes(value)) await saveLayout(selectLayout(layout,value));
+      break;
+    case "return-overview": returnOverview(); break;
+    case "pin-archive": await pinThread(value); break;
     case 'about': case 'connection':
       try {
         if (snapshot.expanded === false) { await invokeAction('expand',{route:'settings',state:transferable()});await poll(); }
         await navigate('settings');
-        releaseSettings.pick(action==='about'?'updates':'local');
+        releaseSettings.pick(action === "about" ? "updates" : "local");
       } catch {inform('unavailable');}
       break;
-    case "layout": draft=normalizeLayout(layout); draw(true); app.querySelector("#wb-drawer-title")?.focus(); break;
-    case "history": view.filters.drawer="history"; draw(true); app.querySelector("#wb-drawer-title")?.focus(); saveSoon(); break;
-    case "open-event": view.filters.drawer="event"; view.filters.eventKey=value; draw(true); app.querySelector("#wb-drawer-title")?.focus(); saveSoon(); break;
+    case "layout":
+      layoutOrigin=focusReference(element); draft=normalizeLayout(layout);
+      draw(true); app.querySelector("#wb-drawer-title")?.focus(); break;
+    case "history": showDrawer("history",element); break;
+    case "open-event": showDrawer("event",element,value); break;
+    case "open-turn":
+      view.selectedTurn=value;
+      showDrawer("history",element);
+      break;
     case "select-turn": view.selectedTurn=value; draw(true); saveSoon(); break;
     case "latest": view.filters.historyPage=0; view.selectedTurn=null; draw(true); saveSoon(); break;
     case "close-drawer": closeDrawer(); break;
     case "choice": case "page": view.filters[filterKey]=action === "page" ? Number(value) : value; draw(true); saveSoon(); break;
-    case "clear-commands": view.filters.commandStatus=""; view.filters.commandSearch=""; view.filters.commandPage=0; draw(true); saveSoon(); break;
+    case "clear-commands": view.filters.commandStatus=""; view.filters.commandSearch=""; view.filters.commandPage=0; delete view.filters.commandSlow; draw(true); saveSoon(); break;
     case "preset": if(draft){draft=selectLayout(draft,value);draw(true);} break;
     case "reset": if(draft){draft={...draft,active:"overview",order:builtinLayout()};draw(true);} break;
     case "move-module": if(draft){ draft.order=moveItem(draft.order,value,target); draw(true); } break;
@@ -341,12 +492,9 @@ app.addEventListener("click", async event => {
     case "ask-create": case "ask-rename": case "ask-overwrite": case "ask-delete": prompt={kind:action.slice(4),id:value}; draw(true); break;
     case "cancel-prompt": prompt=null; draw(true); break;
     case "apply-layout": if(draft) await saveLayout(draft); break;
-    case "reveal": {
-      const requested = reveal;
-      if (requested && await saveLayout({...layout,order:layout.order.map(item => item.id === requested.target ? {...item,visible:true} : item)})) jump(requested.key,requested.target);
+    case "jump":
+      if (route === "context" || await navigate("context")) jump(value,target,element);
       break;
-    }
-    case "jump": jump(value,target); break;
     case "dismiss-companion": companionBlocked=false; draw(); break;
     case "recover-choose": {
       try { await invokeAction("compact",{route:"context",state:{...transferable(),clickSource:"choose-chat"}}); }
@@ -383,6 +531,8 @@ function updateField(element) {
     if(key.startsWith("anatomy") && key !== "anatomyPage") view.filters.anatomyPage=0;
     if(key.startsWith("file") && key !== "filePage") view.filters.filePage=0;
     if(key.startsWith("command") && key !== "commandPage") view.filters.commandPage=0;
+    if(key.startsWith("cost") && key !== "costPage") { view.filters.costPage=0; view.filters.requestCostPage=0; }
+    if(key.startsWith("trend") && key !== "trendTurn") view.filters.trendTurn=null;
     if(nativeRoute === "requests" && ["source","account","status","sort"].includes(key)) view.filters.handoffRequestPage=0;
     draw(true); saveSoon(); return;
   }
@@ -416,8 +566,13 @@ app.addEventListener("drop",event => {
   if(dragId && target && draft){ event.preventDefault(); draft.order=moveItem(draft.order,dragId,target); dragId="";draw(true); }
 });
 app.addEventListener("dragend",()=>{dragId="";});
-app.addEventListener("keydown",event => {
-  if(prompt || !(draft || view.filters.drawer)) return;
+document.addEventListener("keydown",event => {
+  if (!prompt && ['Enter',' '].includes(event.key) && event.target instanceof SVGElement && event.target.dataset.action) {
+    event.preventDefault();
+    event.target.dispatchEvent(new MouseEvent("click",{bubbles:true}));
+    return;
+  }
+  if(prompt || !(draft || view.filters.drawer || archivePreview)) return;
   if(event.key === "Escape"){event.preventDefault();closeDrawer();return;}
   if(event.key !== "Tab") return;
   const targets=[...app.querySelectorAll('.wb-drawer :is(button,input,select,summary):not(:disabled)')].filter(item => item.getClientRects().length);
@@ -443,12 +598,16 @@ async function poll() {
   pending=true;
   const currentEpoch = snapshotEpoch;
   try {
-    const latest = await native("gate_m3_snapshot");
+    const current = identity();
+    const knownDetails = route === "context" && snapshot.diagnostics && current.threadId && current.rolloutRevision != null
+      ? {threadId:current.threadId,revision:current.rolloutRevision,generation:current.bindingGeneration} : null;
+    const latest = await native("gate_m3_snapshot",{knownDetails});
     if(currentEpoch !== snapshotEpoch){requestAgain=true;return;}
     if(!latest || typeof latest !== "object") return;
     const oldGeneration = scope().bindingGeneration;
     const newGeneration = latest.scope?.bindingGeneration;
     const moved = oldGeneration != null && newGeneration != null && oldGeneration !== newGeneration;
+    if (latest.diagnosticsUnchanged && knownDetails && !moved) latest.diagnostics = snapshot.diagnostics;
     snapshot=latest; loading=false;
     if(!initialized) {
       view = adoptedState(latest.viewState);

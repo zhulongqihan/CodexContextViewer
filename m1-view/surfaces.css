@@ -45,6 +45,8 @@
 .ccv-rail-metric { flex: 1 1 46px; padding-inline: 1px; gap: 2px; }
 .ccv-rail-metric:is([data-route="quota"],[data-route="context"]) { flex-basis: 75px; flex-grow: 1.35; }
 .ccv-rail-metric[data-route="tokens"] { flex-basis: 43px; }
+.ccv-topbar[data-variant="complete"][data-connection="pinned"] [data-route="tokens"] { flex: 0 0 39px; }
+.ccv-topbar[data-variant="complete"][data-connection="pinned"] [data-route="tokens"] svg { display: none; }
 :lang(en) .ccv-rail-metric:is([data-route="quota"],[data-route="context"]) { flex-basis: 80px; }
 .ccv-rail-label { color: var(--surface-muted); font-size: 10px; }
 .ccv-rail-unpin { flex-basis: 49px; color: var(--surface-ink); padding-inline: 1px; }

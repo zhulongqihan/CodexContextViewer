@@ -127,26 +127,43 @@ pub fn update(action: &str, patch: &Value) -> Result<Value, String> {
     Ok(response)
 }
 
-fn threshold(verified: &Value, preference: &Value, now: u64) -> Option<(String, f64, u64, u64)> {
+#[derive(Debug, PartialEq)]
+struct QuotaReminder<'a> {
+    pool: Option<&'a str>,
+    remaining: f64,
+    reset: u64,
+}
+
+fn threshold<'a>(verified: &'a Value, preference: &Value, now: u64) -> Option<QuotaReminder<'a>> {
     if preference["enabled"] != true || verified["sourceStatus"] != "observed" { return None; }
     let period = preference["period"].as_str()?;
-    let threshold = preference["remaining"].as_u64()?;
-    let mut windows = verified["windows"].as_array()?.iter().filter(|window| window["cycle"] == period
-        && quota_sample_current(window["sampledAt"].as_str().or(verified["sampledAt"].as_str()), window["resetsAt"].as_u64(), now));
-    let first = windows.next()?;
-    // A quota cycle with multiple unlabelled pools is ambiguous.
-    if windows.next().is_some() { return None; }
-    let reset = first["resetsAt"].as_u64().filter(|reset| *reset > now)?;
-    let remaining = 100.0 - first["usedPercent"].as_f64().filter(|value| (0.0..=100.0).contains(value))?;
-    (remaining <= threshold as f64).then_some((period.to_owned(), remaining, threshold, reset))
+    let limit = preference["remaining"].as_u64()? as f64;
+    let mut pools = BTreeMap::new();
+    for window in verified["windows"].as_array()?.iter().filter(|window| window["cycle"] == period) {
+        let reset = window["resetsAt"].as_u64();
+        if !quota_sample_current(window["sampledAt"].as_str().or(verified["sampledAt"].as_str()), reset, now) {
+            continue;
+        }
+        let Some(used) = window["usedPercent"].as_f64().filter(|value| (0.0..=100.0).contains(value)) else { continue; };
+        let pool = window["pool"].as_str().filter(|label| !label.trim().is_empty());
+        let reading = QuotaReminder {pool, remaining: 100.0 - used, reset:reset?};
+        pools.entry(pool).and_modify(|entry| *entry = None).or_insert(Some(reading));
+    }
+    let sole_pool = pools.len() == 1;
+    pools.into_values().flatten()
+        .filter(|reading| (sole_pool || reading.pool.is_some()) && reading.remaining <= limit)
+        .min_by(|a,b| a.remaining.total_cmp(&b.remaining).then(a.reset.cmp(&b.reset)))
 }
 
 pub fn reminder(identity: &Value) -> Value {
     let now = unix_millis() / 1000;
     let mut current = store().lock().expect("release preferences");
-    let Some((period, remaining, limit, reset)) = threshold(&identity["quota"], &current.preferences["quotaReminder"], now) else { return Value::Null; };
+    let preference = &current.preferences["quotaReminder"];
+    let Some(QuotaReminder {pool, remaining, reset}) = threshold(&identity["quota"], preference, now) else { return Value::Null; };
+    let period = preference["period"].as_str().unwrap_or_default().to_owned();
+    let limit = preference["remaining"].as_u64().unwrap_or_default();
     let account = identity["activity"]["accountId"].as_str().unwrap_or("unknown");
-    let key = format!("{reset}:{period}:{account}");
+    let key = format!("{reset}:{period}:{account}:{}",pool.unwrap_or_default());
     let mut first = false;
     let at = match current.reminders.get(&key) {
         Some(at) => Some(*at),
@@ -160,7 +177,7 @@ pub fn reminder(identity: &Value) -> Value {
             if persist(&next).is_ok() { *current = next; first = true; Some(now) } else { None }
         }
     };
-    json!({"active":true,"period":period,"remaining":remaining,"threshold":limit,"resetAt":reset,"notifiedAt":at,"justTriggered":first})
+    json!({"active":true,"period":period,"remaining":remaining,"threshold":limit,"pool":pool,"resetAt":reset,"notifiedAt":at,"justTriggered":first})
 }
 
 fn cli_root() -> PathBuf { runtime_root().join("cli").join("window-profile") }
@@ -337,20 +354,27 @@ fn proxy_enabled() -> Option<bool> {
 
 pub fn proxy() -> Value {
     let installed = proxy_enabled();
+    let environment_configured = ["HTTP_PROXY","HTTPS_PROXY","ALL_PROXY"].iter()
+        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     json!({"status":if installed.is_some() { "settings-read" } else { "unavailable" },
-        "configured":installed,"source":"windows-manual-proxy","checkedAt":unix_millis(),"networkTested":false})
+        "configured":installed,"environmentConfigured":environment_configured,
+        "source":"windows-manual-proxy","configurationReadAt":unix_millis()})
 }
 
 pub fn probe_proxy() -> Value {
     let began = std::time::Instant::now();
     let status = public_http_status();
-    let mut result = proxy();
-    result["status"] = json!(match status { Some(407) => "proxy-auth-required", Some(_) => "reachable", None => "unreachable" });
-    result["probeOrigin"] = json!("https://chatgpt.com/");
-    result["networkTested"] = json!(true);
-    result["httpStatus"] = json!(status);
-    result["elapsedMillis"] = json!(began.elapsed().as_millis() as u64);
-    result
+    let result = match status {
+        Some(401) => "authentication-required",
+        Some(403) => "access-denied",
+        Some(407) => "proxy-auth-required",
+        Some(429) => "rate-limited",
+        Some(500..=599) => "server-unavailable",
+        Some(_) => "reachable",
+        None => "unreachable",
+    };
+    json!({"status":result,"probeOrigin":"https://chatgpt.com/","networkTested":true,"testedAt":unix_millis(),
+        "httpStatus":status,"elapsedMillis":began.elapsed().as_millis() as u64})
 }
 
 fn public_http_status() -> Option<u32> {
@@ -432,12 +456,13 @@ pub fn update_status() -> Value {
         "autostartAvailable":autostart})
 }
 
+pub fn open_diagnostics_folder() -> Result<(),String> {
+    let folder = runtime_root().join("exports");
+    no_reparse(&folder).and_then(|_| fs::create_dir_all(&folder)).map_err(|_| "diagnostics-export-path")?;
+    open_path(folder.as_os_str()).map_err(|_| "diagnostics-folder-unavailable".into())
+}
+
 pub fn open_official(target: &str) -> Result<(),String> {
-    #[link(name="shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteW(hwnd: isize, verb: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32) -> isize;
-    }
-    use std::os::windows::ffi::OsStrExt;
     let notes;
     let uri = match target {
         "account" => std::ffi::OsStr::new("https://chatgpt.com/"),
@@ -451,10 +476,19 @@ pub fn open_official(target: &str) -> Result<(),String> {
         }
         _ => return Err("unknown-official-entry".into())
     };
+    open_path(uri).map_err(|_| "official-entry-unavailable".into())
+}
+
+fn open_path(path: &std::ffi::OsStr) -> Result<(),()> {
+    #[link(name="shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(hwnd: isize, verb: *const u16, file: *const u16, parameters: *const u16, directory: *const u16, show: i32) -> isize;
+    }
+    use std::os::windows::ffi::OsStrExt;
     let verb = "open\0".encode_utf16().collect::<Vec<_>>();
-    let wide = uri.encode_wide().chain([0]).collect::<Vec<_>>();
+    let wide = path.encode_wide().chain([0]).collect::<Vec<_>>();
     let status = unsafe { ShellExecuteW(0, verb.as_ptr(), wide.as_ptr(), std::ptr::null(), std::ptr::null(), 1) };
-    if status > 32 { Ok(()) } else { Err("official-entry-unavailable".into()) }
+    if status > 32 { Ok(()) } else { Err(()) }
 }
 
 #[cfg(test)]
@@ -501,13 +535,23 @@ mod tests {
         let now = crate::collectors::unix_seconds(sampled).unwrap() + 30;
         let reset = now + 7_200;
         let window = json!({"cycle":"week","usedPercent":85,"resetsAt":reset,"sampledAt":sampled});
-        assert_eq!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now), Some(("week".into(),15.0,20,reset)));
+        assert_eq!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now), Some(QuotaReminder {pool:None, remaining:15.0, reset}));
         assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now + 960).is_none());
         let mut expired = window.clone();
         expired["resetsAt"] = json!(now);
         assert!(threshold(&json!({"sourceStatus":"observed","windows":[expired]}), &pref, now).is_none());
         assert!(threshold(&json!({"sourceStatus":"stale","windows":[window.clone()]}), &pref, now).is_none());
-        assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone(),window]}), &pref, now).is_none());
+        assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone(),window.clone()]}), &pref, now).is_none());
+        let mut first = window.clone();
+        first["pool"] = json!("main");
+        let mut second = window;
+        second["pool"] = json!("extra");
+        second["usedPercent"] = json!(95);
+        assert_eq!(threshold(&json!({"sourceStatus":"observed","windows":[first,second]}), &pref, now),
+            Some(QuotaReminder {pool:Some("extra"), remaining:5.0, reset}));
+        let raised = json!({"enabled":true,"period":"week","remaining":4});
+        assert!(threshold(&json!({"sourceStatus":"observed","windows":[{"cycle":"week","usedPercent":95,"resetsAt":reset,"sampledAt":sampled,"pool":"extra"}]}),
+            &raised, now).is_none());
     }
 
     #[test]

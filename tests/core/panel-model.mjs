@@ -35,6 +35,7 @@ assert.equal(usageSummary(rows).totalTokens, 60);
 assert.equal(usageSummary(rows).estimatedUsd, 0.003);
 assert.equal(usageSummary(rows).pricedRequests, 2);
 assert.equal(usageSummary(rows).unpricedRequests, 1);
+assert.equal(usageSummary([{estimatedUsd:null,unpricedReason:"model-price-unknown"},{estimatedUsd:null,unpricedReason:"usage-incomplete"},{estimatedUsd:0}]).missingRateRequests,1);
 assert.equal(usageSummary([]).estimatedUsd, null);
 const fullLedger = {
   requests: [rows[0]],

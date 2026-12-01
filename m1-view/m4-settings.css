@@ -1,5 +1,20 @@
-.m4-settings { display: grid; gap: 17px; color: var(--text); width: min(100%, 840px); min-width: 0; }
-.m4-sections { display: flex; align-items: flex-start; flex-wrap: wrap; gap: 4px 6px; padding: 0 0 11px; border-bottom: 1px solid var(--line); }
+.m4-settings { display: grid; gap: 14px; color: var(--text); width: min(100%, 840px); min-width: 0; }
+.m4-sections { display: grid; gap: 8px; padding-block-end: 10px; border-bottom: 1px solid var(--line); }
+.m4-primary-groups { display: flex; flex-wrap: wrap; gap: 4px; }
+.m4-advanced > div, .m4-disclosure > div { display: flex; flex-wrap: wrap; gap: 4px 7px; padding: 7px 0 1px; }
+.m4-disclosure > div { display: grid; gap: 8px; }
+.m4-advanced summary, .m4-disclosure summary { width: fit-content; color: var(--muted); cursor: pointer; padding: 2px 5px; }
+.m4-disclosure { padding: 4px 0; }
+.m4-disclosure[open] { border-block-start: 1px solid var(--line); }
+.m4-rail-form { border-block-start: 1px solid var(--line); padding-block-start: 10px; }
+.m4-rail-form > :is(.m4-rail-preview,.m4-actions) { grid-column: 1 / -1; }
+@media (min-width: 430px) {
+  .m4-rail-form { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .m4-settings .m4-rail-form .m4-field { grid-template-columns: minmax(0,1fr) minmax(56px,38%); }
+}
+.m4-rail-preview { display: flex; justify-content: space-between; align-items: center; gap: 7px; width: min(100%,460px); min-height: 45px; padding: 6px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); color: var(--muted); font-size: 11px; overflow: hidden; }
+.m4-rail-preview strong { display: inline-block; padding: 3px 7px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--accent); transform: translate(var(--axis,0px),var(--lift,0px)); }
+.m4-window-buttons { color: var(--muted); white-space: nowrap; }
 .m4-settings .m4-button {
   color: var(--text); background: var(--surface); border: 1px solid var(--line); border-radius: 6px;
   min-height: 30px; padding: 4px 9px; font: inherit; font-size: 12px; cursor: pointer;
@@ -29,6 +44,10 @@
 .m4-settings textarea { resize: vertical; }
 .m4-check { display: inline-flex; align-items: center; gap: 8px; width: fit-content; }
 .m4-settings .m4-check input { width: 15px; min-height: 0; height: 15px; margin: 0; accent-color: var(--accent); }
+.m4-settings .m4-check input[role="switch"] { appearance: none; flex: 0 0 31px; width: 31px; height: 18px; min-height: 18px; padding: 2px; border: 1px solid var(--line); border-radius: 12px; background: var(--raised); color: var(--muted); cursor: pointer; }
+.m4-settings .m4-check input[role="switch"]::before { content: ""; display: block; width: 12px; height: 12px; border-radius: 50%; background: currentColor; transform: translateX(0); }
+.m4-settings .m4-check input[role="switch"]:checked { background: var(--accent); color: var(--surface); border-color: var(--accent); }
+.m4-settings .m4-check input[role="switch"]:checked::before { transform: translateX(13px); }
 .m4-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .m4-settings .m4-code { font-size: 12px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 9px 11px; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; }
 .m4-settings .m4-notice { line-height: 1.5; overflow-wrap: anywhere; font-size: 12px; padding: 6px 8px; color: var(--text); background: var(--raised); border-radius: 6px; }

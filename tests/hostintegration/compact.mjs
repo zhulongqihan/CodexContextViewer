@@ -11,7 +11,7 @@ if (!playwright || !executablePath) throw new Error('Specify Playwright package 
 const { chromium } = require(playwright);
 const allowed = new Map([
   ['daily.html','text/html; charset=utf-8'], ['daily.mjs','text/javascript'], ['daily.css','text/css'],
-  ['panel.mjs','text/javascript'], ['panel.css','text/css'], ['surfaces.mjs','text/javascript'], ['surfaces.css','text/css'],
+  ['panel.mjs','text/javascript'], ['live-dom.mjs','text/javascript'], ['panel.css','text/css'], ['surfaces.mjs','text/javascript'], ['surfaces.css','text/css'],
   ['quotas.mjs','text/javascript'], ['connection.mjs','text/javascript'],
   ['m4-settings.mjs','text/javascript'], ['m4-labels.mjs','text/javascript'], ['m4-settings.css','text/css'],
 ]);
@@ -87,7 +87,8 @@ try {
   await fallback.getByRole('button',{name:'打开工作台'}).click();
   check('companion overflow gives a one-click workspace fallback', await page.evaluate(()=>window.calls.filter(x=>x.action==='workspace'&&x.route==='context').length === 2));
   await page.getByRole('button',{name:'设置',exact:true}).click();
-  await page.getByText('路线 B 使用 Viewer 自有视图。宿主内置浏览器标签不适用。').waitFor();
+  await page.locator('#m4-section-title').getByText('外观与停靠',{exact:true}).waitFor();
+  check('opening settings does not launch the loopback dashboard',await page.evaluate(()=>!window.calls.some(x=>x.action==='open-browser')));
   await page.getByRole('button',{name:'在浏览器打开看板'}).click();
   check('loopback browser only opens via the explicit bridge action',await page.evaluate(()=>window.calls.filter(x=>x.action==='open-browser').length === 1));
   check('no renderer errors',errors.length === 0);

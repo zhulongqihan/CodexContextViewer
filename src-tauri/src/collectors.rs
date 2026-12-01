@@ -553,7 +553,11 @@ impl Tail {
             })
             .collect();
         if !quota.is_empty() && is_current(self.snapshot.quota_sampled_at.as_deref(), timestamp) {
-            self.snapshot.quota = quota;
+            let mut merged = quota;
+            let updated_pools = merged.iter().map(|window| window.pool.clone()).collect::<BTreeSet<_>>();
+            merged.extend(self.snapshot.quota.drain(..).filter(|prior| !updated_pools.contains(&prior.pool)));
+            merged.truncate(32);
+            self.snapshot.quota = merged;
             self.snapshot.quota_sampled_at = timestamp.map(str::to_owned);
             self.snapshot.quota_plan_type =
                 activity::identifier(&rate_limits["plan_type"]).map(str::to_owned);
@@ -843,7 +847,11 @@ impl Collector {
     }
 
     pub fn local_analytics(&self) -> Value {
-        activity::local_analytics(self.sessions(), self.coverage_complete())
+        activity::local_analytics(self.sessions(), self.coverage_complete(), false)
+    }
+
+    pub fn workbench_analytics(&self) -> Value {
+        activity::local_analytics(self.sessions(), self.coverage_complete(), true)
     }
 
     pub fn latest_account_quota<'a>(&'a self, current: &'a SessionSnapshot) -> &'a SessionSnapshot {

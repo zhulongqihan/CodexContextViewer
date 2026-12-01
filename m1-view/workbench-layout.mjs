@@ -1,6 +1,6 @@
 export const modules = [
-  ["overview",3],["usage",1],["efficiency",2],["trend",3],["anatomy",2],["trace",1],
-  ["changes",1],["files",1],["commands",1],["agents",1],["technical",2],["request-cost",3],
+  ["overview",3],["usage",1],["efficiency",2],["trend",3],["anatomy",3],["trace",3],
+  ["changes",1],["files",2],["commands",3],["agents",2],["technical",1],["request-cost",3],
 ];
 
 const definitions = {

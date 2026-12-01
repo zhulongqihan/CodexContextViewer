@@ -20,6 +20,9 @@ use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
+#[path = "analytics_query.rs"]
+mod analytics_query;
+
 const PROBE_TIMEOUT: Duration = Duration::from_millis(420);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_VIEW_AGE: Duration = Duration::from_millis(700);
@@ -47,7 +50,8 @@ struct ServiceState {
     history: Arc<Vec<RecentSession>>,
     ledger: Value,
     ledger_seen: Option<Instant>,
-    analytics: Value,
+    analytics: Arc<Value>,
+    analytics_version: u64,
     analytics_seen: Option<Instant>,
     workbench_seen: BTreeMap<String, Instant>,
     workbench: BTreeMap<String, (u64, Value)>,
@@ -247,13 +251,25 @@ impl Services {
         current
     }
 
-    pub fn local_analytics(&self) -> Value {
-        let mut state = self.shared.lock().expect("service state");
-        state.analytics_seen = Some(Instant::now());
-        let observed = state.analytics.clone();
-        drop(state);
+    pub fn analytics_page(&self, route: &str, query: &Value) -> Result<Value, String> {
+        let (data, version) = {
+            let mut state = self.shared.lock().expect("service state");
+            state.analytics_seen = Some(Instant::now());
+            if !state.enabled {
+                return Ok(json!({"unavailable":if self.resume_source.is_some() { "paused" } else { "unavailable" }}));
+            }
+            if state.source_failed { return Ok(json!({"unavailable":"unavailable"})); }
+            (state.analytics.clone(), state.analytics_version)
+        };
         self.signal();
-        observed
+        analytics_query::page_view(&data,route,query,version)
+    }
+
+    pub fn analytics_preview(&self, id: &str) -> Result<Value, String> {
+        let canonical = parse_reference(id).filter(|canonical| canonical == id).ok_or("invalid-local-session")?;
+        self.shared.lock().expect("service state").analytics["sessions"].as_array()
+            .and_then(|sessions| sessions.iter().find(|session| session["threadId"] == canonical)).cloned()
+            .ok_or_else(|| "local-session-not-found".to_owned())
     }
 
     pub fn pin_recent(&self, target: Option<&HostTarget>, id: &str) -> Result<(), String> {
@@ -296,7 +312,7 @@ impl Services {
         let bytes = statistics_bytes(&state);
         state.ledger = Value::Null;
         state.ledger_seen = None;
-        state.analytics = Value::Null;
+        state.analytics = Arc::new(Value::Null);
         state.workbench.clear();
         state.analytics_seen = None;
         state.workbench_seen.clear();
@@ -647,6 +663,8 @@ fn view(
         }
         available |= fresh;
     }
+    let mut activity = json!(session.activity);
+    activity["totals"] = session.activity.totals.viewer_json();
     let quota_state = if available { "observed" } else if windows.is_empty() { "unknown" } else { "stale" };
     json!({
         "status": if pinned { "pinned" } else { "bound" },
@@ -674,7 +692,7 @@ fn view(
             "windows": windows, "sourceStatus": quota_state,
             "accountScope": session.activity.account_scope, "planType": quota.quota_plan_type, "sampleMillis":quota_ms
         },
-        "activity": session.activity, "compactionRecords": session.compaction_records
+        "activity": activity, "compactionRecords": session.compaction_records
     })
 }
 
@@ -1007,10 +1025,11 @@ fn loop_worker(
         if want_analytics && analytics_revision != Some(revision)
             && last_analytics.is_none_or(|at| at.elapsed() >= Duration::from_millis(750))
         {
-            let snapshot = collector.local_analytics();
+            let snapshot = collector.workbench_analytics();
             let mut current = state.lock().expect("service state");
             if current.statistics_epoch == statistics_epoch {
-                current.analytics = snapshot;
+                current.analytics = Arc::new(snapshot);
+                current.analytics_version = current.analytics_version.wrapping_add(1);
                 analytics_revision = Some(revision);
                 last_analytics = Some(Instant::now());
             }
@@ -1174,7 +1193,7 @@ mod tests {
             slot.request.pin = Some("fixture".into());
             Arc::make_mut(&mut state.history).push(RecentSession { id:"fixture".into(),label:"fixture".into(),preview:None,sampled_at:None });
             state.ledger = json!({"tokens":15});
-            state.analytics = json!({"days":[1,2]});
+            state.analytics = Arc::new(json!({"days":[1,2]}));
             state.workbench.insert("fixture".into(),(4,json!({"samples":12})));
             state.ledger_seen = Some(Instant::now());
             state.analytics_seen = Some(Instant::now());

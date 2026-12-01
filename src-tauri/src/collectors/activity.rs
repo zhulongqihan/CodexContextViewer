@@ -32,7 +32,7 @@ pub struct TokenAmounts {
 }
 
 impl TokenAmounts {
-    fn read(source: &Value) -> Self {
+    pub(super) fn read(source: &Value) -> Self {
         Self {
             input_tokens: source["input_tokens"].as_u64(),
             cached_input_tokens: source["cached_input_tokens"].as_u64(),
@@ -67,6 +67,8 @@ pub struct Totals {
     pub priced_requests: u64,
     pub unpriced_requests: u64,
     pub requests_missing_usage: u64,
+    #[serde(skip)]
+    pub missing_rate_requests: u64,
     pub estimated_usd: Option<f64>,
     pub cache_savings_usd: Option<f64>,
     #[serde(flatten)]
@@ -74,6 +76,13 @@ pub struct Totals {
 }
 
 impl Totals {
+    // The desktop ledger uses this extra breakdown while the CLI retains its existing JSON fields.
+    pub fn viewer_json(&self) -> Value {
+        let mut totals = serde_json::json!(self);
+        totals["missingRateRequests"] = serde_json::json!(self.missing_rate_requests);
+        totals
+    }
+
     fn add(&mut self, other: &Self) {
         self.requests = self.requests.saturating_add(other.requests);
         self.priced_requests = self.priced_requests.saturating_add(other.priced_requests);
@@ -83,6 +92,7 @@ impl Totals {
         self.requests_missing_usage = self
             .requests_missing_usage
             .saturating_add(other.requests_missing_usage);
+        self.missing_rate_requests = self.missing_rate_requests.saturating_add(other.missing_rate_requests);
         self.tokens.add_reported(&other.tokens);
         if let Some(estimated) = other.estimated_usd {
             self.estimated_usd = Some(self.estimated_usd.unwrap_or_default() + estimated);
@@ -307,6 +317,8 @@ pub struct Activity {
     #[serde(skip)]
     day_totals: BTreeMap<(String, Option<String>), Totals>,
     #[serde(skip)]
+    local_day_totals: BTreeMap<(String, Option<String>), Totals>,
+    #[serde(skip)]
     undated_requests: u64,
     #[serde(skip)]
     truncated_day_totals: bool,
@@ -346,6 +358,7 @@ impl Default for Activity {
             pricing: Pricing::standard(None),
             model_totals: BTreeMap::new(),
             day_totals: BTreeMap::new(),
+            local_day_totals: BTreeMap::new(),
             undated_requests: 0,
             truncated_day_totals: false,
             analytics_speed: Vec::new(),
@@ -747,6 +760,7 @@ impl Activity {
             priced_requests: u64::from(estimated_usd.is_some()),
             unpriced_requests: u64::from(estimated_usd.is_none()),
             requests_missing_usage: u64::from(incomplete),
+            missing_rate_requests: u64::from(matches!(unpriced_reason, Some("model-price-unknown" | "cache-write-price-unknown"))),
             estimated_usd,
             cache_savings_usd,
             tokens: tokens.clone(),
@@ -762,6 +776,12 @@ impl Activity {
             else if self.day_totals.len() < MAX_DAY_BUCKETS { self.day_totals.insert(key, observed.clone()); }
             else { self.truncated_day_totals = true; }
         } else { self.undated_requests += 1; }
+        if let Some(date) = stamp.and_then(local_date) {
+            let key = (date, model.clone());
+            if let Some(total) = self.local_day_totals.get_mut(&key) { total.add(&observed); }
+            else if self.local_day_totals.len() < MAX_DAY_BUCKETS { self.local_day_totals.insert(key, observed); }
+            else { self.truncated_day_totals = true; }
+        }
         self.request_count = self.totals.requests;
         self.requests.push(RequestRow {
             id: id.map(str::to_owned),
@@ -988,10 +1008,10 @@ pub(super) fn ledger_snapshot<'a>(
         }
     }
     let scopes = scopes.into_iter().map(|((account, source), totals)| {
-        serde_json::json!({"accountId":account, "source":source, "totals":totals})
+        serde_json::json!({"accountId":account, "source":source, "totals":totals.viewer_json()})
     }).collect::<Vec<_>>();
     let models = model_totals.into_iter().map(|((account, source, model), totals)| {
-        serde_json::json!({"accountId":account, "source":source, "model":model, "totals":totals})
+        serde_json::json!({"accountId":account, "source":source, "model":model, "totals":totals.viewer_json()})
     }).collect::<Vec<_>>();
     let accounts = accounts
         .into_iter()
@@ -1006,31 +1026,34 @@ pub(super) fn ledger_snapshot<'a>(
         .sort_by(|left, right| compare_at(right.started_at.as_deref(), left.started_at.as_deref()));
     running.truncate(LEDGER_INFLIGHT);
     serde_json::json!({
-        "source":"rollout", "requests":rows, "totals":totals, "scopes":scopes, "accounts":accounts,
+        "source":"rollout", "requests":rows, "totals":totals.viewer_json(), "scopes":scopes, "accounts":accounts,
         "models":models, "pricing":pricing, "sampledAt":sampled_at, "inflight":running,
         "indexedSessions":indexed_sessions, "coverage": if catalog_complete { "complete" } else { "partial" },
         "requestsTruncated":totals.requests > rows.len() as u64,
     })
 }
 
-pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnapshot>, catalog_complete: bool) -> Value {
+pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnapshot>, catalog_complete: bool, local: bool) -> Value {
     const MAX_SPEED_ROWS: usize = 24_000;
     const MAX_ARCHIVE_ROWS: usize = 2_000;
     let mut totals = Totals::default();
     let mut days = BTreeMap::<(&str, Option<&str>, &str, Option<&str>), Totals>::new();
     let mut accounts = BTreeMap::<&str, &SessionSnapshot>::new();
+    let mut account_windows = BTreeMap::new();
     let mut scoped_quotas = Vec::new();
     let mut archive = Vec::new();
     let mut speed = Vec::new();
     let mut tools = BTreeMap::<&str, u64>::new();
     let mut commands = BTreeMap::<&str, u64>::new();
     let mut skills = BTreeMap::<&str, u64>::new();
+    let mut event_days = BTreeMap::<(&str, &str, &str, &str), u64>::new();
     let mut undated_requests = 0;
     let mut day_buckets_truncated = false;
     let mut speed_samples_truncated = false;
     for session in sessions {
         let data = &session.activity;
-        for ((date, model), observed) in &data.day_totals {
+        let day_totals = if local { &data.local_day_totals } else { &data.day_totals };
+        for ((date, model), observed) in day_totals {
             days.entry((date, model.as_deref(), data.session_source, data.account_id.as_deref())).or_default().add(observed);
         }
         totals.add(&data.totals);
@@ -1045,9 +1068,23 @@ pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnap
         for (counter, source) in [(&mut tools, &session.workbench.tools), (&mut commands, &session.workbench.command_counts), (&mut skills, &session.workbench.skills)] {
             for (label,count) in source { *counter.entry(label.as_str()).or_default() += count; }
         }
+        if local {
+            day_buckets_truncated |= session.workbench.day_counts_truncated;
+            for ((date, kind, label), count) in &session.workbench.day_counts {
+                let total = event_days.entry((date, kind, label, data.session_source)).or_default();
+                *total = total.saturating_add(*count);
+            }
+        }
         if let Some(id) = data.account_id.as_deref() {
             let entry = accounts.entry(id).or_insert(session);
             if compare_at(session.quota_sampled_at.as_deref(),entry.quota_sampled_at.as_deref()).is_gt() { *entry = session; }
+            if local {
+                for window in &session.quota {
+                    let key = (id, window.pool.as_deref(), window.window_minutes);
+                    let selected = account_windows.entry(key).or_insert(window);
+                    if compare_at(window.sampled_at.as_deref(),selected.sampled_at.as_deref()).is_gt() { *selected = window; }
+                }
+            }
         } else if session.quota_sampled_at.is_some() { scoped_quotas.push(session); }
         if data.sampled_at.is_some() { archive.push(session); }
     }
@@ -1055,8 +1092,10 @@ pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnap
     speed_samples_truncated |= speed.len() > MAX_SPEED_ROWS;
     speed.truncate(MAX_SPEED_ROWS);
     let speed: Vec<_> = speed.into_iter().map(|(sample,source)|{
-        json!({"sampledAt":sample.sampled_at,"model":sample.model,"source":source,"basis":sample.basis,
-            "latencyMs":sample.latency_ms,"timeToFirstTokenMs":sample.time_to_first_token_ms,"tokensPerSecond":sample.tokens_per_second,"scope":sample.scope,"status":sample.status})
+        let mut row = json!({"sampledAt":sample.sampled_at,"model":sample.model,"source":source,"basis":sample.basis,
+            "latencyMs":sample.latency_ms,"timeToFirstTokenMs":sample.time_to_first_token_ms,"tokensPerSecond":sample.tokens_per_second,"scope":sample.scope,"status":sample.status});
+        if local { row["localDate"] = json!(sample.sampled_at.as_deref().and_then(local_date)); }
+        row
     }).collect();
     archive.sort_by(|left,right|compare_at(right.activity.sampled_at.as_deref(),left.activity.sampled_at.as_deref())
         .then_with(||left.thread_id.cmp(&right.thread_id)));
@@ -1065,14 +1104,22 @@ pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnap
     let archive:Vec<_>=archive.iter().take(MAX_ARCHIVE_ROWS).map(|session| {
         let data=&session.activity;
         let project=session.project_label();
-        json!({"threadId":session.thread_id,"project":project,"preview":session.recent_preview,"sampledAt":data.sampled_at,
-            "model":data.model,"source":data.session_source,"accountId":data.account_id,"totals":data.totals})
+        let mut row = json!({"threadId":session.thread_id,"project":project,"preview":session.recent_preview,"sampledAt":data.sampled_at,
+            "model":data.model,"source":data.session_source,"accountId":data.account_id,"totals":data.totals});
+        if local { row["localDate"] = json!(data.sampled_at.as_deref().and_then(local_date)); }
+        row
     }).collect();
     let quota_row = |id: Option<&str>, session: &SessionSnapshot| {
         json!({"accountId":id,"threadId":id.is_none().then_some(&session.thread_id),"scope":if id.is_some(){"account"}else{"session"},
             "planType":session.quota_plan_type,"windows":session.quota,"sampledAt":session.quota_sampled_at,"source":"rollout-account-snapshot"})
     };
-    let mut quota_rows:Vec<_>=accounts.iter().map(|(&id,&session)|quota_row(Some(id),session)).collect();
+    let mut by_account = BTreeMap::<&str, Vec<_>>::new();
+    for ((id, _, _), window) in account_windows { by_account.entry(id).or_default().push(window); }
+    let mut quota_rows:Vec<_>=accounts.iter().map(|(&id,&session)|{
+        let mut row = quota_row(Some(id),session);
+        if let Some(windows) = by_account.remove(id) { row["windows"] = json!(windows); }
+        row
+    }).collect();
     scoped_quotas.sort_by(|a,b|compare_at(b.quota_sampled_at.as_deref(),a.quota_sampled_at.as_deref()));
     quota_rows.extend(scoped_quotas.into_iter().take(48).map(|session|quota_row(None,session)));
     let days:Vec<_>=days.into_iter().map(|((date,model,source,account),totals)|json!({"date":date,"model":model,"source":source,"accountId":account,"totals":totals})).collect();
@@ -1081,10 +1128,30 @@ pub(super) fn local_analytics<'a>(sessions: impl Iterator<Item = &'a SessionSnap
         values.sort_by(|(name,a),(other,b)|b.cmp(a).then_with(||name.cmp(other)));
         values.into_iter().take(120).map(|(name,count)|json!({"name":name,"count":count})).collect()
     }
-    json!({"source":"rollout","coverage": if catalog_complete {"complete"} else {"partial"}, "sampledAt":sampled_at,
-        "indexedSessions":indexed_sessions,"days":days,"dateBasis":"utc-rollout","totals":totals,"sessions":archive,"speed":speed,"tools":ranked(tools),"commands":ranked(commands),"skills":ranked(skills),
+    let mut analytics = json!({"source":"rollout","coverage": if catalog_complete {"complete"} else {"partial"}, "sampledAt":sampled_at,
+        "indexedSessions":indexed_sessions,"days":days,"dateBasis":if local {"windows-local"} else {"utc-rollout"},"totals":totals,"sessions":archive,"speed":speed,"tools":ranked(tools),"commands":ranked(commands),"skills":ranked(skills),
         "quotaAccounts":quota_rows,"undatedRequests":undated_requests,"dayBucketsTruncated":day_buckets_truncated,"speedTruncated":speed_samples_truncated,
-        "archiveTruncated":indexed_sessions>MAX_ARCHIVE_ROWS})
+        "archiveTruncated":indexed_sessions>MAX_ARCHIVE_ROWS});
+    if local {
+        analytics["eventDays"] = json!(event_days.into_iter().map(|((date, kind, name, source), count)|
+            json!({"date":date,"kind":kind,"name":name,"source":source,"count":count})).collect::<Vec<_>>());
+    }
+    analytics
+}
+
+pub(super) fn local_date(stamp: &str) -> Option<String> {
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, System::Time::SystemTimeToTzSpecificLocalTimeEx};
+
+    unix_seconds(stamp)?;
+    let field = |from, to| stamp[from..to].parse::<u16>().ok();
+    let utc = SYSTEMTIME {
+        wYear: field(0, 4)?, wMonth: field(5, 7)?, wDay: field(8, 10)?, wDayOfWeek: 0,
+        wHour: field(11, 13)?, wMinute: field(14, 16)?, wSecond: field(17, 19)?, wMilliseconds: 0,
+    };
+    let mut local = SYSTEMTIME::default();
+    // The Windows timezone database supplies the correct offset on the date of the event.
+    if unsafe { SystemTimeToTzSpecificLocalTimeEx(std::ptr::null(), &utc, &mut local) } == 0 { return None; }
+    Some(format!("{:04}-{:02}-{:02}", local.wYear, local.wMonth, local.wDay))
 }
 
 pub(crate) fn unix_seconds(stamp: &str) -> Option<u64> {
@@ -1132,6 +1199,17 @@ pub(crate) fn unix_seconds(stamp: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewer_ledger_preserves_zero_and_distinguishes_missing_rates() {
+        let mut total = Totals { estimated_usd: Some(0.0), ..Totals::default() };
+        total.add(&Totals { unpriced_requests: 2, missing_rate_requests: 1, requests_missing_usage: 1, ..Totals::default() });
+        let viewer = total.viewer_json();
+        assert_eq!(viewer["estimatedUsd"], 0.0);
+        assert_eq!(viewer["missingRateRequests"], 1);
+        assert_eq!(viewer["requestsMissingUsage"], 1);
+        assert!(serde_json::json!(total).get("missingRateRequests").is_none());
+    }
 
     #[test]
     fn orb_progress_uses_explicit_same_turn_telemetry_only() {

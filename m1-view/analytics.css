@@ -17,6 +17,8 @@
 .m3a-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 7px 9px; margin-block: 9px; }
 .m3a-analytics header .m3a-controls { margin: 0; }
 .m3a-select { display: grid; gap: 3px; color: var(--a-dim); font-size: 12px; }
+.m3a-select { min-width: 0; }
+.m3a-select select { max-width: min(34ch, 100%); text-overflow: ellipsis; }
 .m3a-analytics :is(input,button,select) { color: var(--a-text); font: inherit; margin: 0; border: 1px solid var(--a-border); border-radius: 6px; background: var(--a-panel); padding: 4px 8px; min-height: 29px; max-width: 100%; }
 .m3a-analytics button { cursor: pointer; }
 .m3a-analytics button:hover:not(:disabled) { background: var(--a-hover); }
@@ -42,13 +44,29 @@
 .m3a-metrics :is(dt,small) { color: var(--a-dim); font-size: 12px; }
 .m3a-metrics dd { margin: 1px 0 0; font-size: 16px; font-weight: 650; font-variant-numeric: tabular-nums; }
 .m3a-heat-wrap { overflow-x: auto; }
-.m3a-heat { display: inline-grid; grid-auto-flow: column; grid-template-rows: repeat(7, 18px); grid-auto-columns: 18px; gap: 2px; padding: 3px; }
+.m3a-heat-panel { display: grid; grid-template-columns: minmax(0,1.3fr) minmax(0,1fr); align-items: start; gap: 10px 22px; }
+.m3a-heat-panel > * { min-width: 0; }
+.m3a-heat-panel .m3a-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.m3a-heat-panel .m3a-metrics > :first-child { grid-column: 1 / -1; }
+.m3a-heat { display: inline-grid; grid-template-rows: 20px repeat(7, 19px); grid-auto-columns: 20px; gap: 3px; padding: 3px; }
+.m3a-heat [data-month] { white-space: nowrap; font-size: 11px; color: var(--a-dim); min-width: 0; }
 .m3a-analytics :is(.m3a-heat-day,.m3a-heat-day:hover) { min-height: 0; padding: 0; margin: 0; border: 0; border-radius: 3px; background: none; }
-.m3a-heat-day svg { width: 18px; height: 18px; display: block; }
+.m3a-heat-day::before, .m3a-heat-key i {
+  content: ""; display: block; width: 100%; height: 100%; border: 1px solid transparent; border-radius: 3px;
+  background-color: var(--day-color, transparent);
+}
+.m3a-heat-day[data-status="empty"]::before, .m3a-heat-key i[data-status="empty"] {
+  background: transparent; border-style: dashed; border-color: var(--a-border);
+}
+.m3a-heat-day[data-status="missing"]::before { background: repeating-linear-gradient(135deg,var(--a-border) 0 2px,transparent 2px 4px); }
+.m3a-heat-day[data-status="zero"]::before { border-color: var(--a-accent); }
 .m3a-heat-day[aria-pressed="true"] { outline: 2px solid var(--a-accent); outline-offset: -1px; }
+.m3a-heat-key { display: flex; flex-wrap: wrap; gap: 5px 12px; margin: 6px 0 12px; color: var(--a-dim); font-size: 12px; }
+.m3a-heat-key span { display: inline-flex; align-items: center; gap: 4px; }
+.m3a-heat-key i { width: 13px; height: 13px; }
 .m3a-dist { list-style: none; padding: 0; margin-block: 12px 0; }
-.m3a-dist li { display: grid; grid-template-columns: minmax(90px,1fr) minmax(100px,3fr) minmax(48px,auto); align-items: center; gap: 6px 10px; padding-block: 4px; }
-.m3a-dist span { overflow-wrap: anywhere; }
+.m3a-dist li { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,2fr) max-content; align-items: center; gap: 6px 10px; padding-block: 5px; }
+.m3a-dist span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .m3a-dist progress { width: 100%; accent-color: var(--a-accent); }
 .m3a-dist strong { text-align: end; font-variant-numeric: tabular-nums; }
 .m3a-insights-groups, .m3a-sub { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 10px 14px; }
@@ -58,4 +76,32 @@
 .m3a-analytics summary { color: var(--a-accent); cursor: pointer; }
 .m3a-sub { margin-top: 9px; }
 .m3a-sub .m3a-controls { grid-column: 1 / -1; }
-@media (max-width: 520px) { .m3a-analytics section { padding: 10px; } .m3a-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+.m3a-topline dd { font-size: clamp(16px, 3vw, 24px); overflow-wrap: anywhere; }
+.m3a-compare { display: flex; flex-wrap: wrap; gap: 5px; margin: 8px 0; }
+.m3a-compare button { display: inline-flex; align-items: center; gap: 6px; color: var(--a-dim); min-height: 24px; max-width: min(30ch, 100%); }
+.m3a-compare button span, .m3a-chart figcaption span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.m3a-chart figcaption span { min-width: 0; display: block; max-width: 31ch; }
+.m3a-chart figcaption span svg { display: inline; vertical-align: -.1em; margin-inline-end: 4px; }
+.m3a-model { overflow-wrap: anywhere; }
+.m3a-account-list { display: grid; gap: 18px; }
+.m3a-quota-account + .m3a-quota-account { border-top: 1px solid var(--a-border); padding-top: 12px; }
+.m3a-quota-grid { display: grid; grid-template-columns: repeat(auto-fill,minmax(min(100%,175px),1fr)); gap: 8px; margin-top: 8px; }
+.m3a-quota-reading { display: grid; gap: 3px; min-width: 0; padding: 8px 10px; border: 1px solid var(--a-border); border-radius: 7px; }
+.m3a-quota-reading strong { font-size: 19px; }
+.m3a-quota-reading small, .m3a-quota-reading[data-quota-state="stale"] { color: var(--a-dim); }
+.m3a-quota-reading[data-quota-state="stale"] { background: var(--a-hover); border-style: dashed; }
+.m3a-archive { list-style: none; padding: 0; margin: 10px 0 0; }
+.m3a-archive li { display: grid; grid-template-columns: minmax(0,1fr) max-content auto; gap: 8px 14px; align-items: center; padding: 9px 0; border-top: 1px solid var(--a-border); }
+.m3a-archive li > div:first-child { display: grid; gap: 2px 8px; min-width: 0; }
+.m3a-archive li small { color: var(--a-dim); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.m3a-archive-readings { display: grid; white-space: nowrap; font-variant-numeric: tabular-nums; color: var(--a-dim); }
+.m3a-archive-actions { display: flex; flex-wrap: wrap; gap: 5px; justify-content: end; }
+@media (max-width: 570px) {
+  .m3a-analytics section { padding: 10px; }
+  .m3a-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .m3a-archive li { grid-template-columns: minmax(0,1fr) max-content; }
+  .m3a-archive-actions { grid-column: 1 / -1; justify-content: start; }
+  .m3a-dist li { grid-template-columns: minmax(0,1fr) max-content; gap: 2px 8px; }
+  .m3a-dist progress { grid-column: 1 / -1; grid-row: 2; }
+  .m3a-heat-panel { grid-template-columns: minmax(0,1fr); }
+}

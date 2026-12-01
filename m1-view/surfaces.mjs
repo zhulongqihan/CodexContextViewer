@@ -9,7 +9,7 @@ const labels = {
     expand: "展开快捷入口", collapse: "收起快捷入口", dragHint: "拖动移动，右键管理", close: "关闭",
     restoreOrb: "显示悬浮圆球", hideOrb: "隐藏悬浮圆球", exit: "退出 Viewer", history: "详情与历史", cache: "缓存命中",
     unknown: "暂无数据", remaining: "剩余", occupied: "占用", past: "已过期", weekly: "周", short: "短周期", requestUnit: "次", firstToken: "首字", following: "自动跟随中", pinned: "已固定",
-    quotaLeft:"额度余", weekLeft:"周余", shortLeft:"短余", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢复自动跟随", sampled:"上次采样", notRecorded:"未记录", openFailed:"未打开", actionFailed:"未打开，请切回 Codex 重试", drag:"拖动圆球", orbShortQueued:"排队", orbShortWaiting:"等首字", orbShortRunning:"运行中", orbShortStreaming:"生成中",
+    quotaLeft:"额度余", weekLeft:"周余", shortLeft:"短余", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢复自动跟随", sampled:"上次采样", notRecorded:"未记录", sessionTotal:"本会话累计", openFailed:"未打开", actionFailed:"未打开，请切回 Codex 重试", drag:"拖动圆球", orbShortQueued:"排队", orbShortWaiting:"等首字", orbShortRunning:"运行中", orbShortStreaming:"生成中",
   },
   "zh-TW": {
     orbQueued: "請求排隊中", orbWaiting: "等待首字", orbRunning: "回合進行中", orbStreaming: "串流生成中", orbElapsed: "已用時",
@@ -18,7 +18,7 @@ const labels = {
     expand: "展開快速入口", collapse: "收合快速入口", dragHint: "拖曳移動，按右鍵管理", close: "關閉",
     restoreOrb: "顯示懸浮圓球", hideOrb: "隱藏懸浮圓球", exit: "結束 Viewer", history: "詳細資料與歷史", cache: "快取命中",
     unknown: "暫無資料", remaining: "剩餘", occupied: "佔用", past: "已過期", weekly: "週", short: "短週期", requestUnit: "次", firstToken: "首字", following: "自動跟隨中", pinned: "已固定",
-    quotaLeft:"額度餘", weekLeft:"週餘", shortLeft:"短餘", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢復自動跟隨", sampled:"上次採樣", notRecorded:"未記錄", openFailed:"未開啟", actionFailed:"未開啟，請切回 Codex 再試", drag:"拖曳圓球", orbShortQueued:"排隊", orbShortWaiting:"等首字", orbShortRunning:"執行中", orbShortStreaming:"生成中",
+    quotaLeft:"額度餘", weekLeft:"週餘", shortLeft:"短餘", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢復自動跟隨", sampled:"上次採樣", notRecorded:"未記錄", sessionTotal:"本對話累計", openFailed:"未開啟", actionFailed:"未開啟，請切回 Codex 再試", drag:"拖曳圓球", orbShortQueued:"排隊", orbShortWaiting:"等首字", orbShortRunning:"執行中", orbShortStreaming:"生成中",
   },
   en: {
     orbQueued: "Request queued", orbWaiting: "Waiting for first token", orbRunning: "Turn in progress", orbStreaming: "Streaming", orbElapsed: "Elapsed",
@@ -27,7 +27,7 @@ const labels = {
     expand: "Show shortcuts", collapse: "Close shortcuts", dragHint: "Drag to move, right-click to manage", close: "Close",
     restoreOrb: "Show floating ring", hideOrb: "Hide floating ring", exit: "Exit Viewer", history: "Details and history", cache: "Cache hits",
     unknown: "No data yet", remaining: "remaining", occupied: "used", past: "Expired", weekly: "Weekly", short: "Short", requestUnit: "requests", firstToken: "first token", following: "Following automatically", pinned: "Pinned",
-    quotaLeft:"Quota left", weekLeft:"Week left", shortLeft:"Short left", contextUsed:"Ctx used", unpin:"Unpin", unpinHint:"Unpin and follow active chat", sampled:"Last sampled", notRecorded:"Not recorded", openFailed:"Try again", actionFailed:"Could not open. Return to Codex and try again.", drag:"Move floating ring", orbShortQueued:"Queue", orbShortWaiting:"Wait", orbShortRunning:"Run", orbShortStreaming:"Live",
+    quotaLeft:"Quota left", weekLeft:"Week left", shortLeft:"Short left", contextUsed:"Ctx used", unpin:"Unpin", unpinHint:"Unpin and follow active chat", sampled:"Last sampled", notRecorded:"Not recorded", sessionTotal:"Session total", openFailed:"Try again", actionFailed:"Could not open. Return to Codex and try again.", drag:"Move floating ring", orbShortQueued:"Queue", orbShortWaiting:"Wait", orbShortRunning:"Run", orbShortStreaming:"Live",
   },
 };
 
@@ -128,7 +128,7 @@ export function readingModel(snapshot, prefs = {}) {
       : { label:model.quota.label, compactLabel:label, value:word(locale,'past'), fraction:null, level:'historical', detail:`${label} · ${word(locale,'past')} · ${sampled}` };
   }
   if (isNumber(usage?.totalTokens)) {
-    model.tokens = { value: railTokens.format(usage.totalTokens), level: "good", detail: `${whole.format(usage.totalTokens)} Token` };
+    model.tokens = { value: railTokens.format(usage.totalTokens), level: "good", detail: `${word(locale,"sessionTotal")} ${whole.format(usage.totalTokens)} Token` };
   }
   if (isNumber(activity?.speed?.tokensPerSecond)) {
     const speed = decimal.format(activity.speed.tokensPerSecond);

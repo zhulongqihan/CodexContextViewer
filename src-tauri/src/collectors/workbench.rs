@@ -8,6 +8,7 @@ const ROWS: usize = 360;
 const COUNTERS: usize = 512;
 const FILES: usize = 256;
 const TRENDS: usize = 540;
+const DAILY_EVENTS: usize = 4096;
 
 #[derive(Clone, Debug, Default)]
 pub(super) struct Workbench {
@@ -15,7 +16,7 @@ pub(super) struct Workbench {
     trend: VecDeque<Point>,
     turns: BTreeMap<u64, Turn>,
     files: VecDeque<FileActivity>,
-    file_names: BTreeSet<(String, u64)>,
+    file_names: BTreeSet<u64>,
     commands: VecDeque<Command>,
     agents: VecDeque<Agent>,
     attachments: VecDeque<Attachment>,
@@ -23,6 +24,8 @@ pub(super) struct Workbench {
     pub(super) tools: BTreeMap<String, u64>,
     pub(super) command_counts: BTreeMap<String, u64>,
     pub(super) skills: BTreeMap<String, u64>,
+    pub(super) day_counts: BTreeMap<(String, &'static str, String), u64>,
+    pub(super) day_counts_truncated: bool,
     turn_ids: BTreeMap<u64, u64>,
     active_turn: Option<u64>,
     next_turn: u64,
@@ -40,6 +43,8 @@ pub(super) struct Workbench {
     last_mode: Option<&'static str>,
     pub(super) parent_thread: Option<String>,
     agent_label: Option<String>,
+    recent_usage: Option<activity::TokenAmounts>,
+    cumulative_usage: Option<activity::TokenAmounts>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -56,6 +61,7 @@ struct Trace {
     call_id: Option<String>,
     tool: Option<String>,
     duration_ms: Option<u64>,
+    exit_code: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -96,6 +102,8 @@ struct Turn {
 struct FileActivity {
     kind: &'static str,
     name: String,
+    path_id: String,
+    label: String,
     turn: u64,
     at: Option<String>,
     tool: String,
@@ -106,11 +114,13 @@ struct FileActivity {
 struct Command {
     #[serde(skip)]
     key: Option<u64>,
+    call_id: Option<String>,
     name: String,
     label: String,
     status: &'static str,
     turn: u64,
     at: Option<String>,
+    started_at: Option<String>,
     duration_ms: Option<u64>,
     background: Option<bool>,
     exit_code: Option<i64>,
@@ -269,6 +279,20 @@ pub(super) fn filename(path: &str) -> Option<String> {
     (!looks_random).then(|| last.to_owned())
 }
 
+fn file_identity(path: &str, name: &str) -> (u64, String) {
+    let path = path.trim_matches(['\'', '"', '`', '(', ')', '[', ']', ',']).trim();
+    let path = path.replace('\\', "/");
+    let parts: Vec<_> = path.split('/').filter(|part| !part.is_empty() && *part != ".").collect();
+    let key = hash(parts.join("/"));
+    // Only conventional folders are displayed. The key distinguishes any
+    // records whose safe labels end up looking the same.
+    let mut folders: Vec<_> = parts.iter().rev().skip(1).take(2).copied()
+        .take_while(|part| matches!(*part, "src" | "tests" | "test" | "docs" | "lib" | "app" | "scripts" | "assets" | "fixtures" | "include")).collect();
+    folders.reverse();
+    folders.push(name);
+    (key, folders.join("/"))
+}
+
 fn event_id(payload: &Value) -> Option<u64> {
     activity::identifier(&payload["call_id"])
         .or_else(|| activity::identifier(&payload["id"]))
@@ -289,7 +313,7 @@ fn status(v: &Value) -> &'static str {
     }
 }
 
-fn executable(value: &Value) -> (String, Option<&'static str>) {
+fn executable(value: &Value) -> (String, Option<&'static str>, String) {
     let text = value
         .as_str()
         .or_else(|| value.as_array()?.iter().rev().find_map(Value::as_str))
@@ -327,30 +351,72 @@ fn executable(value: &Value) -> (String, Option<&'static str>) {
         "cp",
         "mv",
     ];
-    let operation = text
+    let words: Vec<_> = text
         .split(|c: char| c.is_whitespace() || "&|;()'\"".contains(c))
         .filter(|s| !s.is_empty())
-        .map(|word| {
-            word.rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(word)
-                .trim_end_matches(".exe")
-        })
-        .find_map(|word| {
-            safe.iter()
-                .find(|original| original.eq_ignore_ascii_case(word))
-                .copied()
-        });
-    let kind = operation.and_then(|binary| match binary {
+        .take(40)
+        .collect();
+    let known = |word: &str| {
+        let word = word.rsplit(['/', '\\']).next().unwrap_or(word);
+        let word = word.strip_suffix(".exe").or_else(|| word.strip_suffix(".EXE")).unwrap_or(word);
+        safe.iter().find(|original| original.eq_ignore_ascii_case(word)).copied()
+    };
+    let operation = words.first().and_then(|word| known(word)).map(|binary| {
+        if matches!(binary, "pwsh" | "powershell" | "sh" | "bash" | "cmd") {
+            // Use only literal names after a shell command flag. The arguments
+            // and arbitrary command text never appear in the summary.
+            let command_start = words.iter().position(|word| {
+                ["-command", "-c", "-lc", "/c"].iter().any(|flag| flag.eq_ignore_ascii_case(word))
+            }).map(|index| index + 1);
+            if let Some(inner) = command_start.and_then(|index| words.get(index).and_then(|word| known(word)).map(|name| (index,name))) {
+                return inner;
+            }
+        }
+        (0, binary)
+    });
+    let binary = operation.map(|(_, binary)| binary).unwrap_or("terminal");
+    let kind = match binary {
         "rg" | "grep" | "find" => Some("search"),
         "cat" | "type" | "Get-Content" => Some("read"),
         "Set-Content" | "cp" | "mv" => Some("write"),
         _ => None,
-    });
-    (operation.unwrap_or("terminal").to_owned(), kind)
+    };
+    let allowed: &[&str] = match binary {
+        "git" => &["status","diff","log","show","fetch","pull","push","branch","commit","add","checkout","switch","rev-parse","ls-files"],
+        "cargo" => &["check","test","build","run","fmt","clippy","metadata"],
+        "npm" | "pnpm" | "npx" => &["run","test","build","install","lint","exec"],
+        "dotnet" => &["build","test","run","restore"],
+        "docker" => &["compose","build","ps","run","logs"],
+        "python" | "python3" => &["-m"],
+        _ => &[],
+    };
+    let subcommand = operation.and_then(|(i, _)| words.get(i + 1))
+        .and_then(|value| allowed.iter().find(|known| known.eq_ignore_ascii_case(value)).copied());
+    let label = match subcommand {
+        Some(subcommand) => format!("{binary} {subcommand}"),
+        None => binary.to_owned(),
+    };
+    (binary.to_owned(), kind, label)
 }
 
 impl Workbench {
+    fn day_count(&mut self, at: Option<&str>, kind: &'static str, label: &str) {
+        let Some(day) = at.and_then(activity::local_date) else { return; };
+        let key = (day, kind, label.to_owned());
+        if let Some(count) = self.day_counts.get_mut(&key) {
+            *count = count.saturating_add(1);
+        } else {
+            if self.day_counts.len() >= DAILY_EVENTS {
+                self.day_counts_truncated = true;
+                if self.day_counts.first_key_value().is_none_or(|(oldest, _)| oldest.0 > key.0) {
+                    return;
+                }
+                self.day_counts.pop_first();
+            }
+            self.day_counts.insert(key, 1);
+        }
+    }
+
     fn turn_index(&mut self, current: u64, payload: &Value, activate: bool) -> u64 {
         let Some(id) = activity::identifier(&payload["turn_id"]).map(hash) else {
             return self.active_turn.unwrap_or(current);
@@ -423,6 +489,7 @@ impl Workbench {
                 call_id: None,
                 tool: None,
                 duration_ms: None,
+                exit_code: None,
             },
             ROWS,
         );
@@ -479,6 +546,7 @@ impl Workbench {
                 };
                 if let Some(skill) = name(&p["skill"]) {
                     add(&mut self.skills, skill);
+                    self.day_count(at, "skill", skill);
                 }
             }
             ("response_item", "message") => self.message(p, turn, at),
@@ -520,9 +588,18 @@ impl Workbench {
             }
             ("response_item", "function_call_output" | "custom_tool_call_output") => {
                 let bytes = p["output"].as_str().map(|value| value.len() as u64);
+                let id = event_id(p);
+                let command = id.and_then(|id| self.commands.iter().rev().find(|row| row.key == Some(id)));
+                let outcome = command.map(|row| (row.status, row.duration_ms, row.exit_code, row.name.clone()));
                 self.trace("tool", "tool-result", bytes, turn, at, "observed");
                 if let Some(row) = self.trace.back_mut() {
-                    row.call_id = call_ref(event_id(p));
+                    row.call_id = call_ref(id);
+                    if let Some((state, duration, exit_code, tool)) = outcome {
+                        row.status = state;
+                        row.duration_ms = duration;
+                        row.exit_code = exit_code;
+                        row.tool = Some(tool);
+                    }
                 }
             }
             ("event_msg", "exec_command_begin" | "exec_command_end") => {
@@ -693,6 +770,7 @@ impl Workbench {
             .unwrap_or(&Value::Null);
         self.tool_count += 1;
         add(&mut self.tools, name);
+        self.day_count(at, "tool", name);
         self.trace(
             "tool",
             name,
@@ -741,6 +819,7 @@ impl Workbench {
                     .or_else(|| super::workbench::name(&args_object["skill"]))
                 {
                     add(&mut self.skills, skill);
+                    self.day_count(at, "skill", skill);
                 }
             }
             _ => {}
@@ -772,20 +851,14 @@ impl Workbench {
         let Some(label) = filename(path) else {
             return;
         };
-        // One projected row per file, kind and turn even when raw action and
-        // structured completion records represent the same operation.
-        if self
-            .files
-            .iter()
-            .rev()
-            .take(30)
-            .any(|row| row.name == label && row.kind == kind && row.turn == turn)
-        {
+        let (fingerprint, display) = file_identity(path, &label);
+        let path_id = format!("{fingerprint:016x}");
+        // Action and completion events can report the same operation.
+        if self.files.iter().rev().any(|row| row.path_id == path_id && row.kind == kind && row.turn == turn) {
             return;
         }
-        let fingerprint = hash(path);
         if self.file_names.len() < COUNTERS {
-            self.file_names.insert((label.clone(), fingerprint));
+            self.file_names.insert(fingerprint);
         }
         self.file_event_count += 1;
         self.turn(turn).files += 1;
@@ -794,6 +867,8 @@ impl Workbench {
             FileActivity {
                 kind,
                 name: label,
+                path_id,
+                label: display,
                 turn,
                 at: at.map(str::to_owned),
                 tool: tool.into(),
@@ -809,7 +884,9 @@ impl Workbench {
         } else {
             &p["command"]
         };
-        let (name, file_kind) = executable(command);
+        let (name, file_kind, label) = executable(command);
+        let explicit_start = activity::source_timestamp(&p["started_at"])
+            .or_else(|| activity::source_timestamp(&p["startedAt"]));
         let exit_code = p["exit_code"].as_i64().or_else(|| p["exitCode"].as_i64());
         let state = exit_code
             .map(|code| if code == 0 { "succeeded" } else { "failed" })
@@ -826,6 +903,14 @@ impl Workbench {
                         .saturating_add(d["nanos"].as_u64().unwrap_or_default() / 1_000_000),
                 )
             });
+        let previous = self.commands.iter().rev().find(|row| key.is_some() && row.key == key);
+        let started = explicit_start.or_else(|| previous.and_then(|row| row.started_at.as_deref()))
+            .or_else(|| (!final_row).then_some(at).flatten());
+        let duration = duration.or_else(|| {
+            if !final_row { return None; }
+            started.zip(at).and_then(|(begin, end)| activity::elapsed_millis(begin, end))
+        });
+        let started_at = started.map(str::to_owned);
         let background = p["background"]
             .as_bool()
             .or_else(|| p["is_background"].as_bool())
@@ -844,7 +929,8 @@ impl Workbench {
                     .filter(|row| row.call_id.as_deref() == Some(&key))
                 {
                     row.status = state;
-                    row.duration_ms = duration;
+                    row.duration_ms = duration.or(row.duration_ms);
+                    row.exit_code = exit_code.or(row.exit_code);
                     if row.tool.is_none() {
                         row.tool = Some(name.clone());
                     }
@@ -856,6 +942,7 @@ impl Workbench {
                         row.call_id = Some(key);
                         row.tool = Some(name.clone());
                         row.duration_ms = duration;
+                        row.exit_code = exit_code;
                     }
                 }
             }
@@ -871,6 +958,11 @@ impl Workbench {
                 row.duration_ms = duration.or(row.duration_ms);
                 row.exit_code = exit_code.or(row.exit_code);
             }
+            if name != "terminal" && (row.label == "terminal" || label.split_whitespace().count() > row.label.split_whitespace().count()) {
+                row.label = label;
+                row.name = name;
+            }
+            if started_at.is_some() { row.started_at = started_at; }
             row.background = background.or(row.background);
             return;
         }
@@ -886,15 +978,18 @@ impl Workbench {
         self.command_count += 1;
         self.turn(turn).commands += 1;
         add(&mut self.command_counts, &name);
+        self.day_count(at, "command", &name);
         self.truncated |= push(
             &mut self.commands,
             Command {
                 key,
-                label: format!("{name} …"),
+                call_id: call_ref(key),
+                label,
                 name,
                 status: if final_row { state } else { "observed" },
                 turn,
                 at: at.map(str::to_owned),
+                started_at,
                 duration_ms: duration,
                 background,
                 exit_code,
@@ -935,13 +1030,18 @@ impl Workbench {
                 .or_else(|| agent_label(&p["agent_nickname"]))
                 .unwrap_or_else(|| "agent".into());
             let state = match (kind, status(&p["status"])) {
-                ("spawn", "unknown") => "spawned",
+                ("spawn", "unknown" | "succeeded") => "spawned",
+                ("close", "unknown" | "succeeded") => "detached",
+                ("resume", "unknown" | "succeeded") => "running",
                 (_, observed) => observed,
             };
             if let Some(existing) = self.agents.iter_mut().find(|row| row.id == id) {
-                existing.status = state;
+                if state != "unknown" { existing.status = state; }
+                if label != "agent" { existing.label = label; }
                 existing.kind = kind;
-                existing.at = at.map(str::to_owned);
+                if at.is_some() && super::is_current(existing.at.as_deref(),at) {
+                    existing.at = at.map(str::to_owned);
+                }
                 continue;
             }
             self.agent_count += 1;
@@ -975,6 +1075,10 @@ impl Workbench {
         revisions: u64,
     ) {
         let turn = self.turn_index(turn, payload, false);
+        let recent = &payload["info"]["last_token_usage"];
+        let cumulative = &payload["info"]["total_token_usage"];
+        self.recent_usage = recent.is_object().then(|| activity::TokenAmounts::read(recent));
+        self.cumulative_usage = cumulative.is_object().then(|| activity::TokenAmounts::read(cumulative));
         let previous = self.trend.back();
         if previous.is_some_and(|point| {
             point.turn == turn && point.context_tokens == count && point.total_tokens == total
@@ -1022,15 +1126,24 @@ impl Workbench {
         let mut agents = self.agents.clone();
         for child in children.take(FILES) {
             let id = format!("agent-{:08x}", hash(child.thread_id.as_str()) as u32);
-            if agents.iter().any(|item| item.id == id) {
-                continue;
-            }
             let state = child
                 .workbench
                 .turns
                 .last_key_value()
                 .and_then(|(_, row)| row.status)
                 .unwrap_or("unknown");
+            if let Some(row) = agents.iter_mut().find(|item| item.id == id) {
+                if row.label == "agent" {
+                    if let Some(label) = &child.workbench.agent_label { row.label.clone_from(label); }
+                }
+                if child.activity.sampled_at.is_some()
+                    && super::is_current(row.at.as_deref(),child.activity.sampled_at.as_deref())
+                {
+                    row.at.clone_from(&child.activity.sampled_at);
+                    if state != "unknown" && row.status != "detached" { row.status = state; }
+                }
+                continue;
+            }
             agents.push_back(Agent {
                 kind: "spawn",
                 id,
@@ -1048,6 +1161,7 @@ impl Workbench {
         let agent_count = self.agent_count.max(agents.len() as u64);
         json!({
             "source":"rollout", "sampledAt":session.activity.sampled_at, "coverage": if partial { "partial" } else { "observed" },
+            "usageScopes":{"recentRequest":self.recent_usage,"sessionTotal":self.cumulative_usage,"sampledAt":session.sampled_at},
             "counts":{"user":self.categories.get("user").map_or(0,|category|category.count),"files":files,"tools":self.tool_count,"commands":self.command_count,"changes":session.activity.changes.len(),"agents":agent_count,"attachments":self.attachment_count},
             "context":{"categories":categories,"entries":self.trace,"estimated":true,"unattributedTokens":null},
             "trace":self.trace,"trend":self.trend,"turns":turns,"files":self.files,"commands":self.commands,"agents":agents,"attachments":self.attachments,
@@ -1074,5 +1188,44 @@ fn kind_for_agent(kind: &str) -> &'static str {
         "collab_close_end" => "close",
         "collab_resume_end" => "resume",
         _ => "activity",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_identity_distinguishes_same_names_and_hides_parent_paths() {
+        let mut view = Workbench::default();
+        view.file(r"D:\workspace\src\main.rs", "read", "read_file", 3, None);
+        view.file("D:/workspace/src/./main.rs", "read", "read_file", 3, None);
+        view.file("D:/workspace/tests/main.rs", "read", "read_file", 3, None);
+        view.file("D:/workspace/credentials.json", "read", "read_file", 3, None);
+        assert_eq!(view.files.len(), 2);
+        assert_eq!(view.files[0].label, "src/main.rs");
+        assert_eq!(view.files[1].label, "tests/main.rs");
+        assert_ne!(view.files[0].path_id, view.files[1].path_id);
+        for row in &view.files {
+            assert!(!serde_json::to_string(row).unwrap().contains("workspace"));
+        }
+    }
+
+    #[test]
+    fn safe_command_label_and_trace_keep_only_observed_timing() {
+        let mut view = Workbench::default();
+        let start = Some("2026-12-01T13:00:00Z");
+        let end = Some("2026-12-01T13:00:02Z");
+        let payload = json!({"id":"synthetic-command","command":"pwsh -NoProfile -Command 'git status omitted'","exit_code":7});
+        view.command(&payload, 3, start, false);
+        view.command(&payload, 3, end, true);
+        assert_eq!(view.commands.len(), 1);
+        let command = &view.commands[0];
+        assert_eq!(command.label, "git status");
+        assert_eq!(command.started_at.as_deref(), start);
+        assert_eq!(command.duration_ms, Some(2000));
+        assert_eq!(view.trace[0].exit_code, Some(7));
+        assert_eq!(view.trace[0].duration_ms, Some(2000));
+        assert!(!serde_json::to_string(command).unwrap().contains("omitted"));
     }
 }

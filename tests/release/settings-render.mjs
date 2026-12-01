@@ -31,7 +31,7 @@ const version='0.2.0';
 const ensure=(description,condition)=>{assert.ok(condition,description);checks.push(description);};
 
 async function pageFor(surface,locale,theme,width) {
-  const context=await browser.newContext({viewport:{width,height:648},colorScheme:theme});
+  const context=await browser.newContext({viewport:{width,height:surface === 'panel' ? 552 : 740},colorScheme:theme});
   await context.route('**/*',routing=>routing.request().url().startsWith(origin) ? routing.continue() : routing.abort());
   await context.addInitScript(({surface,locale,theme,id,version})=>{
     const sampledAt=new Date().toISOString();
@@ -49,10 +49,18 @@ async function pageFor(surface,locale,theme,width) {
       if(command==='gate_m3_action'){window.calls.push({action:args.action,route:args.route});if(args.action==='navigate')state.route=args.route;return {ok:true};}
       if(command==='gate_preferences'){Object.assign(state.preferences,args.patch);return structuredClone(state.preferences);}
       if(command==='release_state')return structuredClone(release);
+      if(command==='gate_refresh'){window.calls.push({action:'gate_refresh'});return;}
       if(command!=='release_action')return {ok:true};
       const {action,payload}=args;
       window.calls.push(args);
-      if(action==='save-preferences')Object.assign(release.preferences,payload);
+      if(action==='save-preferences'){
+        Object.assign(release.preferences,payload);
+        if(typeof payload.reducedMotion==='boolean')state.reducedMotion=payload.reducedMotion;
+      }
+      if(action==='save-subscription'){
+        state.subscription=structuredClone(payload.subscription);release.subscription=state.subscription;
+        return {subscription:state.subscription};
+      }
       if(action==='apply-recommended'){backup=structuredClone(release.preferences);Object.assign(release.preferences,payload);release.recommendedBackup=true;}
       if(action==='restore-recommended'){release.preferences=backup;release.recommendedBackup=false;}
       if(action==='apply-cli-window'){release.cli={canRestore:true,applied:true};release.model.configured=payload.tokens;release.model.configuredModel=payload.model;}
@@ -60,7 +68,7 @@ async function pageFor(surface,locale,theme,width) {
       if(action==='export-diagnostics')return {ok:true,path:'fixtures/diagnostic.json'};
       if(action==='copy-diagnostics'&&window.failClipboard)throw new Error('clipboard-unavailable');
       if(action==='clear-statistics')release.diagnostics.statisticsBytes=0;
-      if(action==='probe-proxy')return {status:'reachable',networkTested:true,httpStatus:200,elapsedMillis:10};
+      if(action==='probe-proxy')return {status:'access-denied',networkTested:true,httpStatus:403,elapsedMillis:10,testedAt:Date.now()};
       return {ok:true};
     }};
   },{surface,locale,theme,id,version});
@@ -71,6 +79,11 @@ async function pageFor(surface,locale,theme,width) {
 }
 
 const section=(page,key)=>page.locator(`[data-m4-section="${key}"]`);
+const pickSection=async(page,key)=>{
+  const pick=section(page,key);
+  if(!await pick.isVisible()) await page.locator('.m4-advanced summary').click();
+  await press(pick);
+};
 const byFocus=(page,key)=>page.locator(`[data-focus="m4-${key}"]`);
 const press=async (locator,key='Enter')=>{await locator.focus();await locator.press(key);};
 const called=(page,action)=>page.waitForFunction(action=>window.calls.some(entry=>entry.action===action),action);
@@ -81,7 +94,7 @@ try {
   await press(panel.getByRole('button',{name:`Viewer 版本 ${version}`}), 'Space');
   await panel.locator('h2#m4-section-title').getByText('版本与更新').waitFor();
   ensure('Compact settings has exactly nine keyboard-reachable sections',await panel.locator('.m4-sections button').count()===9);
-  ensure('Compact settings remains single-column without an aside',await panel.locator('aside').count()===0);
+  ensure('Compact settings is a dedicated page with no product tabs or sidebar',await panel.getByRole('tab').count()===0 && await panel.locator('aside').count()===0);
   await panel.getByText('版本一致',{exact:true}).waitFor();
   await panel.getByText('测试版',{exact:true}).waitFor();
   await panel.getByText('0.2.1',{exact:true}).waitFor();
@@ -89,12 +102,14 @@ try {
   await clickAndWait(panel,'打开版本说明','open-official');
   await press(section(panel,'account'));
   await panel.getByText('Fixture · Fixture Pool',{exact:true}).waitFor();
+  await panel.getByText('缓存命中诊断',{exact:true}).click();
   await panel.getByText('50%',{exact:true}).waitFor();
   await panel.locator('input[name=reminder]').check();
   await panel.locator('select[name=reminderPeriod]').selectOption('week');
   await panel.locator('input[name=remaining]').fill('19');
-  await clickAndWait(panel,'保存','save-preferences');
-  ensure('Quota rule retains the explicit quota cycle and threshold',await panel.evaluate(()=>window.calls.some(x=>x.payload?.quotaReminder?.period==='week'&&x.payload.quotaReminder.remaining===19)));
+  await panel.locator('input[name=remaining]').press('Tab');
+  await panel.waitForFunction(()=>window.calls.some(x=>x.payload?.quotaReminder?.remaining===19));
+  ensure('Quota rule applies without a separate Save action',await panel.evaluate(()=>window.calls.some(x=>x.payload?.quotaReminder?.period==='week'&&x.payload.quotaReminder.remaining===19)));
   await panel.getByRole('button',{name:'打开官方账号入口'}).click();
   ensure('Account opening uses a separate explicit official action',await panel.evaluate(()=>window.calls.some(x=>x.action==='open-official'&&x.payload?.target==='account')));
   await panel.getByRole('button',{name:'账号与共享池',exact:true}).last().click();
@@ -102,7 +117,19 @@ try {
   ensure('Account and model quota actions share the real quota dashboard',await panel.locator('[data-shared-pools]').count()===1);
 
   await panel.getByRole('button',{name:'设置',exact:true}).click();
-  await press(section(panel,'context'));
+  await pickSection(panel,'appearance');
+  await panel.getByRole('img',{name:'控制条位置预览'}).waitFor();
+  await panel.getByRole('switch',{name:'显示悬浮圆球'}).uncheck();
+  await panel.getByRole('switch',{name:'显示悬浮圆球'}).check();
+  const motion=panel.getByRole('switch',{name:'减少动态效果'});
+  await motion.check();
+  await panel.waitForFunction(()=>document.documentElement.dataset.reducedMotion==='true');
+  await motion.uncheck();
+  await panel.waitForFunction(()=>document.documentElement.dataset.reducedMotion==='false');
+  ensure('Motion switch changes the rendered theme preference',true);
+  if(await panel.locator('.m4-advanced[open]').count()) await panel.locator('.m4-advanced summary').click();
+  await capture(panel,'P1-紧凑设置首页.png');
+  await pickSection(panel,'context');
   await panel.getByText('sample-provider',{exact:true}).waitFor();
   await panel.getByText('262,144',{exact:true}).waitFor();
   await panel.locator('select[name=instructionLevel]').selectOption('4');
@@ -134,23 +161,44 @@ try {
   await panel.getByRole('button',{name:'恢复应用前设置'}).waitFor();
   await clickAndWait(panel,'恢复应用前设置','restore-recommended');
   await panel.getByRole('button',{name:'恢复应用前设置'}).waitFor({state:'hidden'});
+  await panel.locator('.m4-disclosure summary').getByText('草稿建议',{exact:true}).click();
   await panel.locator('input[name=draftEnabled]').check();
   await panel.locator('textarea[name=draftInput]').fill('检查当前项目的三个结果');
   await panel.getByRole('button',{name:'生成候选'}).click();
   await panel.getByText(/请根据下列要点继续/).waitFor();
-  await press(section(panel,'host'));
+  await pickSection(panel,'host');
   await panel.locator('input[name=titleCandidateEnabled]').check();
   await panel.locator('textarea[name=titleInput]').fill('执行结果与验收');
   await panel.getByRole('button',{name:'生成候选'}).click();
   await panel.getByText('讨论 · 执行结果与验收',{exact:true}).waitFor();
-  await press(section(panel,'proxy'));
+  await pickSection(panel,'proxy');
   ensure('Opening proxy settings does not start a network probe',await panel.evaluate(()=>!window.calls.some(x=>x.action==='probe-proxy')));
-  await clickAndWait(panel,'检测到 ChatGPT 的连通性','probe-proxy');
-  await panel.getByText('已收到 HTTP 响应 · 200 · 10 ms',{exact:true}).waitFor();
+  await clickAndWait(panel,'测试 ChatGPT 连接','probe-proxy');
+  await panel.getByText('已收到 HTTP 响应 · 403 · 10 ms',{exact:true}).waitFor();
+  await panel.getByText('已连通，但站点拒绝访问。检查代理或网络策略。',{exact:true}).waitFor();
+  ensure('Configuration read and actual network test have separate timestamps',await panel.getByText('实际测试时间',{exact:true}).count()===1 && await panel.getByText('检查配置时间',{exact:true}).count()===1);
 
+  await pickSection(panel,'fees');
+  await panel.getByRole('button',{name:'编辑订阅实付'}).click();
+  await panel.locator('input[name=amount]').fill('0');
+  await clickAndWait(panel,'保存','save-subscription');
+  await panel.getByText(/^(US\$|\$)0\.00$/).waitFor();
+  ensure('Subscription payment retains an actual zero',await panel.evaluate(()=>window.calls.some(x=>x.action==='save-subscription'&&x.payload.subscription.amount===0)));
+
+  await panel.getByRole('button',{name:'返回',exact:true}).click();
+  await panel.getByRole('tab',{name:'用量',exact:true}).click();
+  await panel.locator('[data-control=usage-view]').selectOption('reference');
+  await panel.getByRole('button',{name:'编辑订阅实付'}).click();
+  await panel.locator('.m2-paid-form [name=amount]').fill('4.25');
+  await clickAndWait(panel,'保存','save-subscription');
+  await panel.getByText(/^(US\$|\$)4\.25$/).waitFor();
+  ensure('Compact API cost screen edits payment in place',await panel.getByRole('tab',{name:'用量',exact:true}).getAttribute('aria-selected')==='true');
   await panel.getByRole('tab',{name:'会话',exact:true}).click();
   await panel.getByRole('button',{name:'更多',exact:true}).click();
   await press(panel.getByRole('button',{name:'连接状态',exact:true}));
+  await clickAndWait(panel,'重新识别','gate_refresh');
+  ensure('Chat ID is in technical details',!await panel.getByText(id,{exact:true}).isVisible());
+  await panel.getByText('技术详情',{exact:true}).click();
   await panel.getByText(id,{exact:true}).waitFor();
   await panel.getByRole('button',{name:'诊断预览'}).click();
   await panel.getByText(/"schema": 1/).waitFor();
@@ -159,15 +207,16 @@ try {
   await panel.getByText('剪贴板不可用。可手动选择文本。',{exact:true}).waitFor();
   await clickAndWait(panel,'导出诊断','export-diagnostics');
   await panel.getByText('fixtures/diagnostic.json',{exact:true}).waitFor();
-  await panel.getByRole('button',{name:'清理统计缓存'}).click();
+  await clickAndWait(panel,'打开导出目录','open-diagnostics-folder');
+  await panel.getByRole('button',{name:'重新生成统计'}).click();
   ensure('Cache removal requires explicit confirmation',await panel.evaluate(()=>!window.calls.some(x=>x.action==='clear-statistics')));
   await panel.keyboard.press('Escape');
-  await panel.getByRole('button',{name:'确认清理'}).waitFor({state:'hidden'});
-  await panel.getByRole('button',{name:'清理统计缓存'}).click();
-  await clickAndWait(panel,'确认清理','clear-statistics');
+  await panel.getByRole('button',{name:'确认重新生成'}).waitFor({state:'hidden'});
+  await panel.getByRole('button',{name:'重新生成统计'}).click();
+  await clickAndWait(panel,'确认重新生成','clear-statistics');
   await panel.getByText('当前统计缓存为空。',{exact:true}).waitFor();
   await panel.evaluate(()=>window.disconnect());
-  await panel.getByText('尚未识别会话',{exact:true}).waitFor();
+  await panel.getByText('正在识别当前对话',{exact:true}).waitFor();
   ensure('Connection change withdraws the prior chat identifier',await panel.getByText(id,{exact:true}).count()===0);
   await panel.locator('.m2-panel-scroll').evaluate(node=>{node.scrollTop=0;});
   await capture(panel,'M4-紧凑设置与诊断.png');
@@ -185,7 +234,7 @@ try {
   await narrow.locator('h2#m4-section-title').getByText('Appearance and docking').waitFor();
   ensure('English settings has no horizontal overflow at 440px',await narrow.locator('.m4-settings').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
   await press(section(narrow,'local'));
-  await narrow.getByText('Local Codex rollout (read only)',{exact:true}).waitFor();
+  await narrow.getByText('Local Codex session records',{exact:true}).waitFor();
   ensure('No renderer errors',errors.length===0);
 } finally {
   await browser.close();

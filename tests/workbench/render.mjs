@@ -24,7 +24,7 @@ assert.equal(moveItem(a.order,"trend","overview")[0].id,"trend");
 const moduleLoader=createRequire(import.meta.url);
 const {chromium}=moduleLoader(modulePath);
 const assets=fileURLToPath(new URL("../../m1-view/",import.meta.url));
-const allowed=new Set(["workbench.html","workbench.mjs","workbench.css","workbench-layout.mjs","workbench-cards.mjs","workbench-labels.mjs","analytics.mjs","analytics.css","daily.css","surfaces.mjs","connection.mjs","quotas.mjs","panel.mjs","m4-settings.mjs","m4-labels.mjs","m4-settings.css"]);
+const allowed=new Set(["workbench.html","workbench.mjs","workbench.css","workbench-layout.mjs","workbench-cards.mjs","workbench-labels.mjs","analytics.mjs","analytics.css","daily.css","surfaces.mjs","connection.mjs","quotas.mjs","live-dom.mjs","panel.mjs","m4-settings.mjs","m4-labels.mjs","m4-settings.css"]);
 const mime={html:"text/html; charset=utf-8",mjs:"application/javascript; charset=utf-8",css:"text/css; charset=utf-8"};
 const host=http.createServer(async(request,response)=>{
   const file=new URL(request.url,"http://127.0.0.1").pathname.slice(1)||"workbench.html";
@@ -63,21 +63,21 @@ const trace=Array.from({length:29},(_,i)=>({
 }));
 const counts={user:5,files:3,tools:4,commands:3,changes:2,agents:2,attachments:1};
 const requests=Array.from({length:12},(_,i)=>({
-  id:"request-"+i,turn:i+1,at:date(i),model:i%2 ? "gpt-6.2-sol" : "gpt-6.2-astra",totalTokens:2800+i*121,
+  id:"request-"+i,turn:i+1,at:date(i),model:i%2 ? "gpt-6.2-sol" : "codex-fixture-long-reasoning-development-2026-12-build",totalTokens:2800+i*121,
   inputTokens:2220+i*81,cachedInputTokens:i===3?null:620+i*24,outputTokens:580+i*40,
-  estimatedUsd:i===3?null:0.0387+i*0.0012,cacheSavingsUsd:i===3?null:0.00654+i*0.0002,latencyMs:8270+i*351,
+  estimatedUsd:i===3?null:i===0?0:0.0387+i*0.0012,unpricedReason:i===3?"model-price-unknown":null,cacheSavingsUsd:i===3?null:0.00654+i*0.0002,latencyMs:8270+i*351,
 }));
 const speed=trend.map(row=>({turn:row.turn,latencyMs:row.latencyMs,tokensPerSecond:95+row.turn*2,timeToFirstTokenMs:490,basis:"client-observed-turn"}));
 const fixture={
   mode:"workspace",expanded:true,route:"context",summaryPinned:false,scope:{alias:"A",windowGeneration:1,bindingGeneration:5,bound:true,status:"bound",paneScope:"unknown"},
   preferences:{theme:"light",locale:"zh-CN"},hostTheme:"light",viewState:{filters:{},scroll:{},selectedTurn:null},
-  identity:{status:"bound",usage:{contextTokens:118660,contextWindow:275000,totalTokens:201442,inputTokens:47420,cachedInputTokens:12700,outputTokens:5810,sampledAt:date(17)},
-    activity:{model:"gpt-6.2-sol",requests,totals:{estimatedUsd:.5321,cacheSavingsUsd:.09506,pricedRequests:11,unpricedRequests:1,requests:12},pricing:{version:"2026-12-01-standard"},speed:speed.at(-1),speedSamples:speed,
-      changes:[{kind:"model_change",at:date(1)},{kind:"compaction",deltaTokens:-19290,at:date(10)}]}},
+  identity:{status:"bound",threadId:"11111111-1111-4111-8111-111111111111",rolloutRevision:1,bindingGeneration:5,usage:{contextTokens:118660,contextWindow:275000,totalTokens:201442,inputTokens:47420,cachedInputTokens:12700,outputTokens:5810,sampledAt:date(17)},
+    activity:{model:"gpt-6.2-sol",requests,totals:{inputTokens:47420,cachedInputTokens:12700,outputTokens:5810,totalTokens:53230,estimatedUsd:.5321,cacheSavingsUsd:.09506,pricedRequests:11,unpricedRequests:1,missingRateRequests:1,requests:12},pricing:{version:"2026-12-01-standard"},speed:speed.at(-1),speedSamples:speed,
+      changes:[{kind:"model_change",at:date(1),from:"codex-fixture-a",to:"codex-fixture-b"},{kind:"compaction",deltaTokens:-19290,at:date(10)}]}},
   diagnostics:{counts,trace,context:{categories:ids.map(category=>({category,count:trace.filter(row=>row.category===category).length,estimatedTokens:trace.filter(row=>row.category===category).reduce((sum,row)=>sum+row.estimatedTokens,0)})),entries:trace,estimated:true},
-    trend,turns:trend,files:[{kind:"read",name:"viewer.ts",turn:2},{kind:"write",name:"workbench.css",turn:3},{kind:"search",name:"设计文档",turn:4}],
-    commands:[{label:"构建命令 · 参数已脱敏",status:"succeeded",turn:5,durationMs:1810,exitCode:0},{label:"验收命令 · 参数已脱敏",status:"failed",turn:8,durationMs:2900,exitCode:1},{label:"等待后台任务",status:"running",background:true,turn:9}],
-    agents:[{id:"agent-1",label:"分析代理",status:"succeeded",turn:5},{id:"agent-2",label:"agent",status:"spawned",relationship:"observed-child",turn:6}],
+    trend,turns:trend,files:[{kind:"read",name:"src/main.rs",turn:2,at:date(2)},{kind:"write",name:"tests/main.rs",turn:3,at:date(3)},{kind:"search",name:"设计文档",turn:4,at:date(4)}],
+    commands:[{label:"构建命令 · 参数已脱敏",status:"succeeded",turn:5,at:date(5),durationMs:1810,exitCode:0},{label:"验收命令 · 参数已脱敏",status:"failed",turn:8,at:date(8),durationMs:2900,exitCode:1},{label:"等待后台任务",status:"running",background:true,turn:9,at:date(9)}],
+    agents:[{id:"agent-1",label:"分析代理",status:"succeeded",turn:5,at:date(5)},{id:"agent-2",label:"agent",status:"spawned",relationship:"observed-child",turn:6,at:date(6)},{id:"agent-3",label:"agent",status:"failed",turn:7,at:date(7)}],
     attachments:[{kind:"image",mime:"image/png",bytes:48201,estimatedTokens:null,turn:1}],technical:{model:"gpt-6.2-sol",mode:"desktop",source:"rollout",coverage:"complete",hostVersion:"26.1120.6357.0",localAttachmentRead:false},truncated:false},
   analytics:{ledger:{requests,coverage:"complete"},models:[],speeds:[]},
 };
@@ -95,9 +95,16 @@ async function openPage(options={}) {
     window.CCV_PREVIEW={invoke:async(command,payload)=>{
       window.ccvCalls.push({command,payload});
       if(command==="gate_m3_snapshot") return structuredClone(state);
+      if(command==="gate_m3_analytics"){
+        const threadId="22222222-2222-4222-8222-222222222222";
+        if(payload.query.route==="insights")return {revision:3,archive:{items:[{threadId,project:"历史示例",preview:"合成预览",model:"demo",sampledAt:"2026-11-30T21:00:00Z",totals:{totalTokens:0}}],page:1,count:1,lastPage:1}};
+        return {revision:1};
+      }
+      if(command==="gate_m3_archive_preview")return {project:"历史示例",preview:"合成预览",model:"demo",sampledAt:"2026-11-30T21:00:00Z",totals:{totalTokens:0}};
       if(command==="gate_m3_action"){
         const {action,route,state:update}=payload;
         if(action==="navigate"){state.route=route; if(update) state.viewState=structuredClone(update);}
+        if(action==="pin-archive"){state.route=route;state.identity={...state.identity,status:"pinned",threadId:update.threadId};}
         if(action==="save-state") state.viewState=structuredClone(update);
         if(action==="save-layout"){
           state.workbenchLayout=structuredClone(update);
@@ -113,7 +120,7 @@ async function openPage(options={}) {
     }};
   },{fixture,options});
   await page.goto(url);
-  await page.waitForSelector(options.state?.scope?.bound === false ? ".wb-missing h2" : options.state?.route === "requests" ? ".wb-handoff h2" : "#wb-module-overview");
+  await page.waitForSelector(options.state?.scope?.bound === false ? ".wb-missing h2" : ["requests","tokens"].includes(options.state?.route) ? ".wb-handoff h2" : "#wb-module-overview");
   return page;
 }
 async function screenshot(page,name,locator) {
@@ -132,8 +139,14 @@ try {
   assert.equal(await page.evaluate(()=>window.ccvCalls.some(row=>row.payload?.action==="copy-link")),false);
   pass("default-layout","默认总览 11 张卡，包含六个定位入口，复制不会自动写入剪贴板。");
 
+  await action("quick-layout",'[data-value="debug"]').click();
+  assert.equal(await page.evaluate(()=>window.ccvFixture.workbenchLayout.active),"debug");
+  await action("quick-layout",'[data-value="overview"]').click();
+  assert.equal(await cards.count(),11);
   await action("layout").click();
   assert.equal(await page.locator("[data-layout-item]").count(),12);
+  const footer=page.locator(".wb-drawer-actions");
+  assert.equal(await footer.evaluate(el=>innerHeight-el.getBoundingClientRect().bottom<=10),true);
   assert.equal(await page.locator(".wb-presets button").count(),5);
   await action("preset",'[data-value="speed-cost"]').click();
   assert.equal(await page.locator(".wb-layout-preview").getByText("单次请求费用与缓存节省").count(),1);
@@ -163,9 +176,15 @@ try {
   await cost.getByRole("button",{name:"下一页"}).click();
   assert.match(await cost.locator(".wb-pager").innerText(),/2 \/ 2/);
   await cost.getByRole("button",{name:"上一页"}).click();
-  assert.match(await cost.innerText(),/未计价/);
+  assert.match(await cost.innerText(),/\$0\.53/);
+  await cost.locator('[data-filter="costPrice"]').selectOption("missing");
+  assert.match(await cost.locator("tbody").innerText(),/缺费率/);
+  await cost.locator('[data-filter="costPrice"]').selectOption("");
   assert.match(await cost.locator("th").allTextContents().then(values=>values.join("|")),/输入／缓存／输出/);
+  await cost.getByRole("button",{name:"下一页"}).click();
   assert.match(await cost.locator("tbody").innerText(),/2,220 \/ 620 \/ 580/);
+  assert.match(await cost.locator("tbody").innerText(),/\$0\.00/);
+  await cost.getByRole("button",{name:"上一页"}).click();
   await screenshot(page,"02-CTX-25费用与缓存",cost);
 
   await page.setViewportSize({width:1560,height:930});
@@ -190,17 +209,19 @@ try {
   }
   const agents=page.locator("#wb-module-agents");
   assert.match(await agents.innerText(),/已观测到子代理/);
-  assert.match(await agents.innerText(),/已启动/);
+  assert.match(await agents.innerText(),/进行中[\s\S]*已完成[\s\S]*需关注/);
   await anatomy.getByRole("button",{name:"顺序切片"}).click();
   await anatomy.locator('[data-filter="anatomyCategory"]').selectOption("");
   await anatomy.locator('[data-filter="anatomySearch"]').fill("读取");
   await anatomy.getByText("读取配置").first().waitFor();
   await screenshot(page,"03-上下文解剖",anatomy);
-  await anatomy.getByRole("button",{name:"查看明细"}).first().click();
+  const detailsTrigger=anatomy.getByRole("button",{name:"查看明细"}).first();
+  await detailsTrigger.click();
   const eventDetail=page.getByRole("dialog",{name:"明细"});
   await eventDetail.waitFor();
   assert.match(await eventDetail.innerText(),/已观测/);
   await page.keyboard.press("Escape");
+  assert.equal(await detailsTrigger.evaluate(el=>document.activeElement===el),true);
   const traceCard=page.locator("#wb-module-trace");
   await traceCard.locator('[data-filter="traceCategory"]').selectOption("");
   assert.match(await traceCard.innerText(),/推理元数据/);
@@ -212,16 +233,32 @@ try {
   pass("six-pills-and-diagnostics","六个总览入口滚动聚焦目标，工具入口只筛上下文解剖工具分类。分类树、顺序切片、脱敏文本检索、详情和耗时排序通过。");
   pass("rollout-localization","采集器的分类、固定事件标记、状态、子代理关系通过三语核对，并复查卡片和详情实际文字。");
 
+  const files=page.locator("#wb-module-files");
+  assert.match(await files.innerText(),/src\/main\.rs/);
+  assert.match(await files.innerText(),/tests\/main\.rs/);
   const commands=page.locator("#wb-module-commands");
+  await commands.locator('input[type="search"]').fill("后台");
+  await page.evaluate(() => {
+    window.keepFocus=document.activeElement;
+    window.ccvFixture.identity.usage.contextTokens+=21;
+  });
+  await page.waitForFunction(()=>document.querySelector("#wb-module-overview")?.innerText.includes("118,681") ||
+    document.querySelector("#wb-module-overview progress")?.value === 118681);
+  assert.equal(await commands.locator('input[type="search"]').inputValue(),"后台");
+  assert.equal(await page.evaluate(()=>window.keepFocus===document.activeElement),true);
+  await commands.locator('input[type="search"]').fill("");
   await commands.locator('[data-filter="commandStatus"]').selectOption("slow");
-  assert.match(await commands.locator("tbody").innerText(),/验收命令/);
-  assert.doesNotMatch(await commands.locator("tbody").innerText(),/构建命令/);
+  assert.match(await commands.locator(".wb-activity-list").innerText(),/验收命令/);
+  assert.doesNotMatch(await commands.locator(".wb-activity-list").innerText(),/构建命令/);
+  await commands.locator('[data-filter="commandSlow"]').selectOption("1000");
+  assert.match(await commands.locator(".wb-activity-list").innerText(),/构建命令/);
   await commands.getByRole("searchbox",{name:"搜索脱敏命令"}).fill("后台");
   await commands.getByText("没有符合筛选的记录").waitFor();
   await commands.getByRole("button",{name:"清除筛选"}).click();
-  assert.equal(await commands.locator("tbody tr").count(),3);
+  assert.equal(await commands.locator(".wb-activity-list .wb-record").count(),3);
+  assert.equal(await commands.locator('[data-filter="commandSlow"]').inputValue(),"2000");
   await commands.locator('[data-filter="commandStatus"]').selectOption("background");
-  assert.match(await commands.locator("tbody").innerText(),/等待后台任务/);
+  assert.match(await commands.locator(".wb-activity-list").innerText(),/等待后台任务/);
   pass("command-audit","脱敏命令支持失败、耗时 ≥2 秒、后台、搜索与清除筛选。");
 
   await action("history").first().click();
@@ -239,12 +276,14 @@ try {
   await page.locator('[data-layout-visible="anatomy"]').uncheck();
   await action("apply-layout").click();
   assert.equal(await anatomy.count(),0);
-  await action("jump",'[data-value="user"]').click();
-  await page.getByText("目标模块当前隐藏",{exact:false}).waitFor();
-  assert.equal(await anatomy.count(),0);
-  await action("reveal").click();
-  await anatomy.waitFor();
+  const userPill=action("jump",'[data-value="user"]');
+  await userPill.click();
+  await anatomy.getByText("临时查看",{exact:true}).waitFor();
   assert.equal(await page.evaluate(()=>document.activeElement?.dataset.module),"anatomy");
+  assert.equal(await page.evaluate(()=>window.ccvFixture.workbenchLayout.order.find(item=>item.id==="anatomy").visible),false);
+  await anatomy.getByRole("button",{name:"返回总览"}).click();
+  assert.equal(await anatomy.count(),0);
+  assert.equal(await userPill.evaluate(el=>el===document.activeElement),true);
   await action("layout").click();
   for(let remaining=2;remaining>0;remaining--){
     await action("ask-delete").first().click();
@@ -252,7 +291,7 @@ try {
   }
   await action("apply-layout").click();
   assert.equal(await page.evaluate(()=>window.ccvFixture.workbenchLayout.personal.length),0);
-  pass("module-conceal-and-reset","隐藏目标提示与显式确认，定位时重新开启。个人预设删除经过确认。");
+  pass("module-conceal-and-reset","隐藏目标可临时查看再返回总览，原布局保留。个人预设删除经过确认。");
 
   await page.locator(".wb-menu summary").click();
   await action("copy-link").click();
@@ -269,10 +308,17 @@ try {
   assert.equal(await transfer.evaluate(()=>window.ccvCalls.some(({payload})=>payload?.action==="compact" && payload.route==="requests" && payload.state.usageView==="requests" && payload.state.page===20 && payload.state.filters.sort==="duration" && payload.state.selectedTurn==="7")),true);
   pass("same-route-handoff","请求路由、筛选、分页和轮次保留至浮层返回。");
 
-  const side=await openPage({viewport:{width:485,height:760},state:{mode:"companion",preferences:{theme:"dark",locale:"en"}}});
+  const side=await openPage({viewport:{width:484,height:760},state:{mode:"companion",preferences:{theme:"dark",locale:"en"}}});
   const columns=await side.locator(".wb-grid").evaluate(el=>getComputedStyle(el).gridTemplateColumns.split(" ").length);
   assert.equal(columns,1);
   assert.equal(await side.locator(".wb-nav").evaluate(el=>getComputedStyle(el).display),"flex");
+  assert.equal(await side.locator(".wb-nav > button").count(),3);
+  await side.locator('[data-action="side-requests"]').click();
+  await side.locator(".wb-handoff .wb-table-wrap").waitFor();
+  const sideImage=path.join(output,"P1-伴生窄栏484.png");
+  await side.screenshot({path:sideImage,animations:"disabled"});
+  artifacts["P1-伴生窄栏484"]=sideImage;
+  await side.locator('[data-action="side-chat"]').click();
   assert.equal(await side.locator("html").getAttribute("data-theme"),"dark");
   assert.equal(await side.getByRole("heading",{name:"Workbench",exact:true}).count(),1);
   assert.equal(await side.evaluate(()=>document.documentElement.scrollWidth <= innerWidth),true);
@@ -292,6 +338,9 @@ try {
   assert.equal(await side.evaluate(() => window.ccvCalls.some(call => call.payload?.action === "workspace")),true);
   pass("companion-width","485 px 单列无横向溢出，归还聊天焦点与关闭分别触发，窄摘要能一键打开工作台。");
 
+  const handoff=await openPage({state:{route:"tokens"}});
+  await handoff.locator('.wb-handoff [data-action="jump"][data-target="request-cost"]').click();
+  await handoff.locator('#wb-module-request-cost').getByText("临时查看",{exact:true}).waitFor();
   const unknown=await openPage({state:{scope:{alias:"B",bound:false,status:"unknown"},identity:{status:"unknown",reason:"ambiguous"},diagnostics:fixture.diagnostics}});
   assert.equal(await unknown.locator("[data-module]").count(),0);
   await unknown.getByText("发现相似对话",{exact:true}).last().waitFor();
@@ -300,6 +349,20 @@ try {
     && call.payload.state.clickSource === "choose-chat")),true);
   pass("unknown-scope","识别歧义时清空旧数据，选择会话按钮直达选择器。");
 
+  await page.locator(".wb-nav").getByRole("button",{name:"跨会话洞察"}).click();
+  const open=page.locator("[data-preview-thread]").first();
+  await open.click();
+  const archive=page.getByRole("dialog",{name:"会话预览"});
+  await archive.getByText("历史示例",{exact:true}).waitFor();
+  assert.equal(await page.evaluate(()=>window.ccvFixture.identity.threadId),"11111111-1111-4111-8111-111111111111");
+  assert.equal(await page.evaluate(()=>window.ccvCalls.some(call=>call.payload?.action==="pin-archive")),false);
+  await page.keyboard.press("Escape");
+  assert.equal(await open.evaluate(el=>el===document.activeElement),true);
+  await open.click();
+  await archive.getByRole("button",{name:"固定到当前窗口"}).click();
+  await page.waitForFunction(()=>window.ccvFixture.identity.status==="pinned");
+  assert.equal(await page.evaluate(()=>window.ccvFixture.identity.threadId),"22222222-2222-4222-8222-222222222222");
+  pass("archive-preview","只读预览独立保留跟随，点击固定才切换身份。");
   assert.deepEqual(errors,[],"Production renderer generated no JS exceptions.");
   process.stdout.write(JSON.stringify({scope:"M3-workbench-renderer-fixture",passed:true,checks,errors,artifacts})+"\n");
 }finally{

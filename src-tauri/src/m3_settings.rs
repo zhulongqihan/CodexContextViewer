@@ -41,13 +41,17 @@ fn valid(value: &Value) -> bool {
         "speedDefault" => data.is_null() || speed_default(data),
         "palette" => data.as_array().is_some_and(|colors| colors.len() == 5 && colors.iter().all(color)),
         "subscription" => subscription(data),
+        "accountAliases" => data.as_object().is_some_and(|aliases| aliases.len() <= 64 && aliases.iter().all(|(key,value)| {
+            !key.is_empty() && key.len() <= 64 && key.bytes().all(|ch| ch.is_ascii_alphanumeric() || b":-_".contains(&ch))
+                && value.as_str().is_some_and(|name| !name.trim().is_empty() && name.chars().count() <= 32 && !name.chars().any(char::is_control))
+        })),
         _ => false,
     })
 }
 
 fn load() -> Value {
     let path = settings_file();
-    if crate::no_reparse(&path).is_err() || !fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() <= 8192) { return json!({}); }
+    if crate::no_reparse(&path).is_err() || !fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() <= 16_384) { return json!({}); }
     fs::read(path).ok().and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).filter(valid).unwrap_or_else(|| json!({}))
 }
 
