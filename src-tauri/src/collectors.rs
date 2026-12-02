@@ -919,6 +919,8 @@ impl Collector {
 
     pub fn candidate_count(&self) -> usize { self.catalog.len() }
 
+    pub fn scope_confirmed(&self) -> bool { self.scope_confirmed }
+
     pub fn live_can_bind(&self, id: &str) -> bool {
         self.catalog.get(id).zip(self.tails.get(id))
             .is_some_and(|(entry, tail)| entry.stamp == tail.stamp && tail.ready())
@@ -1129,7 +1131,7 @@ fn read_candidate(
     if let Some((resume, mut record)) = tail.oversized_resume.take() {
         let (consumed, complete) = skip_line(&mut reader, end - resume, &mut line, &mut record)?;
         if complete {
-            record.complete(&mut tail, fingerprints_allowed);
+            record.complete(&mut tail, fingerprints_allowed, reader.get_mut().get_mut(), resume + consumed)?;
             tail.offset = resume + consumed;
         } else {
             tail.oversized_resume = Some((resume + consumed, record));
@@ -1164,7 +1166,7 @@ fn read_candidate(
             };
             let next = tail.offset + size as u64 + rest;
             if complete {
-                record.complete(&mut tail, fingerprints_allowed);
+                record.complete(&mut tail, fingerprints_allowed, reader.get_mut().get_mut(), next)?;
                 tail.offset = next;
             } else {
                 tail.oversized_resume = Some((next, record));
@@ -1194,6 +1196,7 @@ fn read_candidate(
 enum OversizedRecord {
     NonBody,
     InlineImage { json: Vec<u8>, open: bool },
+    Compaction,
     Unknown,
 }
 
@@ -1201,6 +1204,9 @@ impl OversizedRecord {
     fn new(prefix: &[u8], live: bool) -> Self {
         if !live { return Self::Unknown; }
         if oversized_non_body(prefix) { return Self::NonBody; }
+        if prefix_member(prefix, "type").and_then(prefix_string).is_some_and(|(kind, _)| kind == "compacted") {
+            return Self::Compaction;
+        }
         if let Some(image) = inline_image_url(prefix) {
             let end = prefix.len() - image.len() + 1;
             let mut record = Self::InlineImage { json: prefix[..end].to_vec(), open: true };
@@ -1215,30 +1221,80 @@ impl OversizedRecord {
         if *open {
             let next = chunk.iter().position(|byte| !byte.is_ascii_graphic() || matches!(byte, b'"' | b'\\'));
             let Some(at) = next else { return; };
-            // The canonical inline data URL is an unescaped ASCII string. On
-            // unexpected escaping or controls, no reduced record is admitted.
             if chunk[at] != b'"' { *self = Self::Unknown; return; }
             *open = false;
             chunk = &chunk[at..];
         }
-        if json.len().saturating_add(chunk.len()) > LINE_BUDGET {
-            *self = Self::Unknown;
-        } else {
-            json.extend_from_slice(chunk);
+        json.extend_from_slice(chunk);
+        while let Some(image) = inline_image_url(json) {
+            let start = json.len() - image.len() + 1;
+            match json[start..].iter().position(|byte| !byte.is_ascii_graphic() || matches!(byte, b'"' | b'\\')) {
+                Some(end) if json[start + end] == b'"' => { json.drain(start..start + end); }
+                Some(_) => { *self = Self::Unknown; return; }
+                None => { json.truncate(start); *open = true; break; }
+            }
         }
+        if json.len() > LINE_BUDGET { *self = Self::Unknown; }
     }
 
-    fn complete(self, tail: &mut Tail, fingerprints_allowed: bool) {
+    fn complete(self, tail: &mut Tail, fingerprints_allowed: bool, file: &mut File, end: u64) -> io::Result<()> {
         let skipped = match self {
             Self::NonBody => true,
             Self::InlineImage { json, open: false } => serde_json::from_slice::<Value>(&json).ok()
+                .is_some_and(|event| tail.apply(&event, fingerprints_allowed)),
+            Self::Compaction => read_compaction_metadata(file, tail.offset, end)?
                 .is_some_and(|event| tail.apply(&event, fingerprints_allowed)),
             _ => false,
         };
         tail.invalid_lines += u64::from(!skipped);
         tail.skipped_non_body += u64::from(skipped);
         tail.unclassified_large += u64::from(!skipped);
+        Ok(())
     }
+}
+
+fn read_compaction_metadata(file: &mut File, start: u64, end: u64) -> io::Result<Option<Value>> {
+    use serde::Deserialize;
+    use serde::de::{IgnoredAny, SeqAccess, Visitor};
+
+    fn skip_history<'de, D: serde::Deserializer<'de>>(de: D) -> Result<(), D::Error> {
+        struct History;
+        impl<'de> Visitor<'de> for History {
+            type Value = ();
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("a replacement history array") }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut values: A) -> Result<(), A::Error> {
+                while values.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(())
+            }
+        }
+        de.deserialize_seq(History)
+    }
+    #[derive(Deserialize)]
+    struct Compaction { #[serde(rename = "type")] kind: String, timestamp: Option<String>, payload: Payload }
+    #[derive(Deserialize)]
+    struct Payload {
+        #[serde(rename = "replacement_history", deserialize_with = "skip_history")]
+        _history: (),
+        id: Option<String>,
+        thread_id: Option<String>,
+        turn_id: Option<String>,
+        #[serde(rename = "type")]
+        kind: Option<String>,
+    }
+    // Project metadata from the original handle. Keep the replay bounded so one
+    // exceptional record cannot monopolize the foreground collector worker.
+    let length = end - start;
+    if length > 4 * PASS_BUDGET { return Ok(None); }
+    let position = file.stream_position()?;
+    file.seek(SeekFrom::Start(start))?;
+    let event = serde_json::from_reader::<_, Compaction>(BufReader::new(file.by_ref().take(length))).ok();
+    file.seek(SeekFrom::Start(position))?;
+    Ok(event.filter(|event| event.kind == "compacted").map(|event| serde_json::json!({
+        "type":event.kind, "timestamp":event.timestamp, "payload":{
+            "id":event.payload.id, "thread_id":event.payload.thread_id,
+            "turn_id":event.payload.turn_id, "type":event.payload.kind
+        }
+    })))
 }
 
 fn inline_image_url(prefix: &[u8]) -> Option<&[u8]> {

@@ -678,6 +678,78 @@ fn live_oversized_tool_record_and_old_turns_keep_active_ready() {
 }
 
 #[test]
+fn live_multi_image_and_compaction_history_keep_current_usage_available() {
+    let fixture = Fixture::new("multi-image-compaction");
+    let image = "A".repeat(2 * LINE_BUDGET);
+    let image_part = format!(r#"{{"type":"input_image","image_url":"data:image/png;base64,{image}"}}"#);
+    let parts = [
+        r#"{"type":"input_text","text":"Synthetic first text"}"#, &image_part,
+        r#"{"type":"input_text","text":"Synthetic middle text"}"#, &image_part,
+        &image_part, r#"{"type":"input_text","text":"Synthetic final text"}"#,
+    ].join(",");
+    let message = format!("{{\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"user\",\"content\":[{parts}]}}}}\n");
+    let history = serde_json::json!([{"content":format!("{}{}","Quoted ] and braces }} and an escaped quote \" ", image)}]);
+    let compaction = format!("{{\"type\":\"compacted\",\"payload\":{{\"replacement_history\":{history},\"thread_id\":\"{A}\",\"id\":\"synthetic-dedup\"}}}}\n");
+    let duplicate = json_line(serde_json::json!({"type":"event_msg","payload":{"type":"context_compacted","id":"synthetic-dedup"}}));
+    fixture.write(A, &(metadata_line(A) + &message + &compaction + &duplicate + &token_line("2026-12-01T09:20:30Z",75)));
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    for _ in 0..8 { collector.refresh().unwrap(); }
+    assert!(collector.active_coverage_complete(), "a multi-image message and compacted history must be readable");
+    let session = collector.session(A).unwrap();
+    assert_eq!(session.context_tokens,Some(75));
+    assert_eq!(session.compaction_records,1);
+    assert_eq!(session.messages.len(),1);
+    assert_eq!(session.messages[0].text,"Synthetic first text\nSynthetic middle text\nSynthetic final text");
+    assert_eq!(collector.diagnostics().live_large_unclassified,0);
+}
+
+#[test]
+fn oversized_compaction_keeps_its_original_workbench_turn() {
+    let fixture = Fixture::new("compaction-original-turn");
+    let started = |turn_id| json_line(serde_json::json!({"type":"event_msg","payload":{"type":"task_started","turn_id":turn_id}}));
+    let started = started("first-turn") + &started("second-turn");
+    let stamp = "2026-12-01T09:20:30Z";
+    for (id, size) in [(A,8), (B,LINE_BUDGET + 20)] {
+        let history = serde_json::json!([{"content":"x".repeat(size)}]);
+        let compacted = format!(
+            "{{\"type\":\"compacted\",\"timestamp\":\"{stamp}\",\"payload\":{{\"replacement_history\":{history},\"id\":\"synthetic\",\"turn_id\":\"first-turn\"}}}}\n"
+        );
+        fixture.write(id, &(metadata_line(id) + &started + &compacted));
+    }
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    wait_until(&mut collector, |c| c.active_coverage_complete());
+    for id in [A,B] {
+        let workbench = collector.workbench_snapshot(id).unwrap();
+        let trace = workbench["trace"].as_array().unwrap().iter().find(|row| row["label"] == "context-compacted").unwrap();
+        assert_eq!(trace["turn"],1);
+        assert_eq!(trace["at"],stamp);
+    }
+}
+
+#[test]
+fn oversized_compactions_reject_foreign_threads_and_malformed_arrays() {
+    let fixture = Fixture::new("compaction-reject");
+    let padding = "a".repeat(LINE_BUDGET + 200);
+    let record = |id: &str, history: &str| format!(
+        "{{\"type\":\"compacted\",\"payload\":{{\"replacement_history\":{history},\"thread_id\":\"{id}\"}}}}\n"
+    );
+    let valid = format!(r#"["{padding}"]"#);
+    let malformed = format!(r#"["{padding}",{{"type":}}]"#);
+    let usage = token_line("2026-12-01T09:20:30Z",75);
+    fixture.write(A, &(metadata_line(A) + &record(B,&valid) + &usage));
+    fixture.write(B, &(metadata_line(B) + &record(B,&malformed) + &usage));
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    for _ in 0..5 { collector.refresh().unwrap(); }
+    assert!(!collector.active_coverage_complete());
+    for id in [A,B] {
+        let session = collector.session(id).unwrap();
+        assert_eq!(session.compaction_records,0);
+        assert_eq!(session.context_tokens,Some(75));
+        assert!(!collector.live_can_bind(id));
+    }
+}
+
+#[test]
 fn fingerprint_batches_release_text_and_replay_by_epoch() {
     let fixture = Fixture::new("fingerprint-batches");
     let first = message_line("Synthetic completed assistant segment, alpha.");

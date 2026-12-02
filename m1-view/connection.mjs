@@ -2,7 +2,9 @@ const messages = {
   waiting: ['等待打开 Codex','等待開啟 Codex','Waiting for Codex','等待 Codex','等待 Codex','Waiting',null],
   background: ['切回 Codex 继续识别','切回 Codex 繼續辨識','Return to Codex to continue','切回 Codex','切回 Codex','Codex inactive',null],
   paused: ['已暂停会话采集','已暫停對話擷取','Session collection paused','已暂停','已暫停','Paused','resume'],
-  indexing: ['正在整理本地会话记录','正在整理本機對話記錄','Indexing local chats','索引中','索引中','Indexing','choose'],
+  indexing: ['正在整理本地会话记录','正在整理本機對話記錄','Preparing local chat records','整理记录','整理記錄','Preparing','choose'],
+  empty: ['还没有本地会话记录，发一条消息后再试','還沒有本機對話記錄，傳送一則訊息後再試','No local chat records yet. Send a message in Codex, then try again.','暂无记录','暫無記錄','No records','retry'],
+  partial: ['部分会话记录读不全，可手动选择当前对话','部分對話記錄讀不完整，可手動選擇目前對話','Some chat records are incomplete. Select the current chat.','记录不全','記錄不全','Incomplete','choose'],
   identifying: ['正在识别当前对话','正在辨識目前對話','Identifying this chat','识别中','辨識中','Identifying','choose'],
   ambiguous: ['发现相似对话','找到相似對話','Found similar chats','相似对话','相似對話','Similar chats','choose'],
   timeout: ['识别超时，可重试或选择会话','辨識逾時，可重試或選擇對話','Identification timed out','已超时','已逾時','Timed out','retry'],
@@ -29,8 +31,11 @@ function stateOf(snapshot, identity) {
   if (reason === 'pin-verification-pending' || identity.pinTarget) return 'pinning';
   if (/ambiguous|not-unique|multiple-match/.test(reason)) return 'ambiguous';
   if (/timeout|budget-exceeded/.test(reason)) return 'timeout';
-  if (/coverage-incomplete|indexing/.test(reason) || identity.status === 'indexing' || snapshot?.collectionStatus === 'indexing') return 'indexing';
+  if (reason === 'candidate-record-unavailable') return 'partial';
+  if (reason === 'no-local-session-records') return 'empty';
+  if (/coverage-incomplete|indexing/.test(reason) || identity.status === 'indexing') return 'indexing';
   if (/unavailable|read-failed/.test(reason) || ['error','failed'].includes(identity.status) || snapshot?.collectionStatus === 'unavailable') return 'unavailable';
+  if (!reason && snapshot?.collectionStatus === 'indexing') return 'indexing';
   return 'identifying';
 }
 

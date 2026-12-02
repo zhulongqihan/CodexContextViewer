@@ -64,6 +64,7 @@ struct ServiceState {
     indexed_count: usize,
     candidate_count: usize,
     indexing: bool,
+    candidate_wait_reason: Option<&'static str>,
     history_indexing: bool,
 }
 
@@ -183,6 +184,7 @@ impl Services {
         }
         let history = inner.history.clone();
         let indexing = inner.indexing || (!inner.source_open && !inner.source_failed);
+        let candidate_wait_reason = inner.candidate_wait_reason;
         let source_failed = inner.source_failed;
         let slot = slot_for(&mut inner.slots, host, binding_generation, now);
         let mut view = if slot
@@ -193,6 +195,7 @@ impl Services {
         } else {
             unknown(if slot.request.pin.is_some() { "pin-verification-pending" }
                 else if source_failed { "rollout-source-unavailable" }
+                else if let Some(reason) = candidate_wait_reason { reason }
                 else if indexing { "candidate-coverage-incomplete" }
                 else { "identity-verification-pending" }, binding_generation)
         };
@@ -877,6 +880,19 @@ fn update_live_index(worker: &mut IdentityWorker, collector: &Collector) -> Opti
     worker.indexed = Some((generation, acknowledged, indexed));
     Some((generation, coverage))
 }
+fn live_candidate_wait_reason(collector: &Collector) -> &'static str {
+    if collector.active_seeding_pending() || collector.active_coverage_complete() {
+        // The reader has more work queued, or the helper still has catalog batches to acknowledge.
+        "candidate-coverage-incomplete"
+    } else if !collector.scope_confirmed() {
+        "rollout-source-unavailable"
+    } else if collector.diagnostics().live_active_sessions == 0 {
+        "no-local-session-records"
+    } else {
+        "candidate-record-unavailable"
+    }
+}
+
 fn probe(worker: &mut IdentityWorker, request: &Request, index_generation: u64) -> Result<Value, IdentityFailure> {
     let host = &request.host;
     let hwnd = format!("0x{:X}", host.hwnd);
@@ -1081,6 +1097,10 @@ fn loop_worker(
                 collector.replay_fingerprints();
             }
         }
+        let candidate_wait_reason = indexed.filter(|(_, ready)| !ready).map(|_| {
+            if live { live_candidate_wait_reason(collector) } else { "candidate-coverage-incomplete" }
+        });
+        state.lock().expect("service state").candidate_wait_reason = candidate_wait_reason;
         if !automatic_index && !live {
             let ids = collector
                 .sessions()
@@ -1109,8 +1129,8 @@ fn loop_worker(
                     .unwrap_or_else(|| unknown(if collector.history_indexing() { "pin-verification-pending" } else { "fixed-record-unavailable" }, generation))
             } else if !automatic_index {
                 unknown("fingerprint-index-unavailable", generation)
-            } else if indexed.is_some_and(|(_, ready)| !ready) {
-                unknown("candidate-coverage-incomplete", generation)
+            } else if let Some(reason) = candidate_wait_reason {
+                unknown(reason, generation)
             } else if worker.is_none() {
                 unknown("identity-worker-unavailable", generation)
             } else {
@@ -1191,6 +1211,65 @@ mod tests {
             process_start_file_time: 100,
             window_generation: 1,
         }
+    }
+
+    #[test]
+    fn live_index_wait_distinguishes_pending_empty_and_unreadable_sources() {
+        let runtime = crate::runtime_root();
+        let root = runtime.join(format!("fixture-index-wait-{}-{}", std::process::id(), unix_millis()));
+        crate::no_reparse(&root).unwrap();
+        std::fs::create_dir(&root).unwrap();
+        let mut collector = Collector::open_live(root.clone()).unwrap();
+        let starting = live_candidate_wait_reason(&collector);
+        collector.refresh().unwrap();
+        let missing_source = live_candidate_wait_reason(&collector);
+
+        let sessions = root.join("sessions");
+        std::fs::create_dir(&sessions).unwrap();
+        collector.rescan_next_refresh();
+        collector.refresh().unwrap();
+        let empty = live_candidate_wait_reason(&collector);
+
+        let id = "11111111-1111-4111-8111-111111111111";
+        let file = sessions.join(format!("rollout-2026-01-01T00-00-00-{id}.jsonl"));
+        let metadata = format!("{}\n", json!({"type":"session_meta","payload":{"id":id}}));
+        std::fs::write(&file, format!("{metadata}invalid-json\n")).unwrap();
+        collector.rescan_next_refresh();
+        collector.refresh().unwrap();
+        let unreadable = live_candidate_wait_reason(&collector);
+        drop(collector);
+        std::fs::write(&file, metadata).unwrap();
+        let mut collector = Collector::open_live(root.clone()).unwrap();
+        collector.refresh().unwrap();
+        let waiting_for_helper = live_candidate_wait_reason(&collector);
+        drop(collector);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(sessions).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert_eq!(starting, "candidate-coverage-incomplete");
+        assert_eq!(missing_source, "rollout-source-unavailable");
+        assert_eq!(empty, "no-local-session-records");
+        assert_eq!(unreadable, "candidate-record-unavailable");
+        assert_eq!(waiting_for_helper, "candidate-coverage-incomplete");
+    }
+
+    #[test]
+    fn switching_generations_reports_the_current_coverage_blocker_without_old_usage() {
+        let service = Services::new(None, None, crate::runtime_root());
+        let host = target();
+        {
+            let mut state = service.shared.lock().unwrap();
+            state.enabled = true;
+            state.source_open = true;
+            state.candidate_wait_reason = Some("candidate-record-unavailable");
+            let slot = slot_for(&mut state.slots, &host, 1, Instant::now());
+            slot.view = json!({"status":"bound","usage":{"contextTokens":7}});
+            slot.updated = Some(Instant::now());
+        }
+        let next = service.snapshot(Some(&host), 2);
+        assert_eq!(next["reason"], "candidate-record-unavailable");
+        assert_eq!(next["bindingGeneration"], 2);
+        assert!(next["usage"].is_null());
     }
 
     #[test]

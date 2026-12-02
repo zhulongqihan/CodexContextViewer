@@ -50,6 +50,24 @@ for (const [reason, key, action] of [
   assert.notEqual(status.label, "未知");
 }
 assert.equal(connectionStatus({ status:"passive-visible",generation:1,identity:{reason:"no-confirmed-codex-window"} }).key,"background");
+for (const [reason, expected, action] of [
+  ["rollout-read-failed", "unavailable", "retry"],
+  ["identity-verification-pending", "identifying", "choose"],
+  ["no-local-session-records", "empty", "retry"],
+  ["candidate-record-unavailable", "partial", "choose"],
+  ["candidate-coverage-incomplete", "indexing", "choose"],
+]) {
+  const state = { collectionStatus:"indexing", identity:{...identity,status:"unknown",reason} };
+  for (const locale of ["zh-CN","zh-TW","en"]) {
+    const result = connectionStatus(state, locale);
+    assert.equal(result.key, expected, reason);
+    assert.equal(result.action, action);
+    assert.ok(result.label && result.short && result.actionLabel);
+    assert.equal(readingModel(state, {locale}).tokens.value, "—");
+  }
+}
+assert.equal(connectionStatus({collectionStatus:"indexing"}).key, "indexing");
+assert.equal(readingModel({collectionStatus:"indexing",identity}).context.value, "95%");
 const live = {...identity, activity:{inflight:[{phase:"streaming",startedAt:sampledAt,tokensPerSecond:20}]}};
 assert.deepEqual(orbRunModel({identity:live},"en",now), {short:"Live",detail:"Streaming · 20 tok/s"});
 assert.equal(readingModel({identity:live}).context.value, "95%");

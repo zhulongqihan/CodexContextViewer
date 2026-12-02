@@ -208,6 +208,15 @@ try {
   await panel.locator('[data-action="paste-pin"]').waitFor();
   await panel.locator('[data-action="picker-close"]').click();
   pass("unknown-clears","识别失效即撤下旧读数，保留手动固定入口");
+  await panel.evaluate(() => {
+    window.fixtureState.collectionStatus = "indexing";
+    window.fixtureState.identity.reason = "candidate-record-unavailable";
+  });
+  await panel.locator('.m2-chat-state [role="status"]').filter({hasText:"部分会话记录读不全"}).waitFor();
+  await panel.getByRole("button",{name:"选择会话",exact:true}).filter({visible:true}).first().click();
+  await panel.locator("#m2-chat-search").waitFor();
+  await panel.locator('[data-action="picker-close"]').click();
+  pass("partial-records-picker","后台整理期间显示当前窗口的记录问题，可直接打开会话选择");
   const peer = await open("panel",484,648,"context",{windowAlias:"B",identity:{...fixture.identity,usage:{...fixture.identity.usage,contextTokens:60000}}});
   await peer.locator(".m2-context-reading").waitFor();
   assert.match(await peer.locator(".m2-context-reading").textContent(), /60,000/);
