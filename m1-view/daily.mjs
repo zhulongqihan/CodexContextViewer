@@ -1,8 +1,9 @@
 import * as surfaces from "./surfaces.mjs";
-import { createPanel } from "./panel.mjs";
+import { pollVisibleSurface, surfaceVisible } from "./live-dom.mjs";
 
 const root = document.querySelector("#surface");
 const config = window.CCV_GATE || { surface: "panel" };
+const { createPanel } = config.surface === "panel" ? await import("./panel.mjs") : {};
 const external = window.__TAURI__?.core?.invoke;
 const bridge = external || window.CCV_PREVIEW?.invoke;
 const preference = matchMedia("(prefers-color-scheme: dark)");
@@ -17,12 +18,14 @@ let panelController;
 let panelRoot;
 let pending = false;
 let repoll = false;
+let restoredPanel;
 
 const api = {
   t: key => surfaces.t?.(key, settings.locale) ?? surfaces.labels?.[settings.locale]?.[key] ?? key,
   locale: () => settings.locale,
   prefs: () => settings,
   icon: surfaces.icon,
+  rememberView: Boolean(bridge && config.surface === "panel" && config.windowAlias !== "standalone"),
   invoke: async (name, args) => {
     if (!bridge) throw new Error("viewer-not-connected");
     return bridge(name, args);
@@ -83,15 +86,16 @@ function paint() {
 }
 
 async function poll() {
-  if (pending) return;
+  if (!surfaceVisible() || pending) return;
   pending = true;
   const at = revision;
   try {
-    const next = await api.invoke("gate_snapshot");
+    const view = api.rememberView ? (restoredPanel ??= api.invoke("gate_surface_state").catch(() => null)) : null;
+    const [next, remembered] = await Promise.all([api.invoke("gate_snapshot"), view]);
     const generation = next.identity?.bindingGeneration ?? next.bindingGeneration ?? 0;
-    if (at !== revision || generation < minimum) return;
+    if (!surfaceVisible() || at !== revision || generation < minimum) return;
     minimum = generation;
-    snapshot = next;
+    snapshot = {...next, remembered};
     if (next.preferences) settings = next.preferences;
     paint();
   } catch { /* Retain native action controls when the bridge is still starting. */ }
@@ -110,8 +114,8 @@ window.addEventListener("ccv-binding-invalidated", event => {
   minimum = event.detail;
   revision++;
   snapshot = { ...snapshot, identity: { status: "unknown", reason: "identity-verification-pending", bindingGeneration: minimum } };
-  paint();
-  if (bridge) {
+  if (surfaceVisible()) paint();
+  if (bridge && surfaceVisible()) {
     if (pending) repoll = true;
     else void poll();
   }
@@ -128,6 +132,8 @@ document.addEventListener("keydown", event => {
 });
 paint();
 if (bridge) {
-  api.action("ready").then(poll).catch(poll);
-  window.setInterval(poll, 200);
+  const ready = api.action("ready").catch(() => {});
+  pollVisibleSurface(async () => { await ready; await poll(); }, 200, {
+    onHide: () => panelController?.suspend?.(),
+  });
 }

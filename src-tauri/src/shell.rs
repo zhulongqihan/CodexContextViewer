@@ -20,6 +20,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+mod webviews;
+
 const BAR_WIDTH: i32 = 160;
 const BAR_HEIGHT: i32 = 36;
 const ORB_EDGE: i32 = 130;
@@ -69,6 +71,11 @@ struct Surface {
     ready: bool,
 }
 
+struct SavedSurfaceState {
+    route: Option<&'static str>,
+    state: Value,
+}
+
 #[derive(Default)]
 struct Slot {
     host: Option<HostTarget>,
@@ -91,9 +98,10 @@ struct Slot {
     dock_collapsed: bool,
     workspace: Surface,
     companion: Surface,
-    dock_creating: bool,
     summary_pinned: bool,
     view_state: Value,
+    surface_states: BTreeMap<&'static str, SavedSurfaceState>,
+    handoff_surface: Option<&'static str>,
     orb_returns_to_host: bool,
     identity_active: bool,
     route: &'static str,
@@ -205,7 +213,13 @@ fn elapsed(started: Instant) -> u64 { started.elapsed().as_millis() as u64 }
 fn alias_for(label: &str) -> &str { label.split_once('-').map_or("standalone", |(_, alias)| alias) }
 
 fn surface_mut<'a>(slot: &'a mut Slot, label: &str) -> &'a mut Surface {
-    if label.starts_with("bar-") { &mut slot.bar } else if label.starts_with("orb-") { &mut slot.orb } else { &mut slot.panel }
+    match label.split_once('-').map_or(label, |(kind, _)| kind) {
+        "bar" => &mut slot.bar,
+        "orb" => &mut slot.orb,
+        "workspace" => &mut slot.workspace,
+        "companion" => &mut slot.companion,
+        _ => &mut slot.panel,
+    }
 }
 
 fn surface(slot: &Slot, label: &str) -> Surface {
@@ -254,7 +268,10 @@ fn visibility(surface: Surface) -> bool {
 }
 
 fn hide(surface: Surface) {
-    if visibility(surface) { unsafe { ShowWindow(hwnd(surface.window), SW_HIDE) }; }
+    if visibility(surface) {
+        unsafe { ShowWindow(hwnd(surface.window), SW_HIDE) };
+        webviews::set_visible(surface.window, false);
+    }
 }
 
 fn orb_keyboard(surface: Surface, enabled: bool) {
@@ -338,7 +355,7 @@ fn ensure_shape(surface: &mut Surface, shape: Shape, width: i32, height: i32) ->
 }
 
 fn show_at(surface: &mut Surface, frame: Frame, shape: Shape, activate: bool) -> bool {
-    if surface.window == 0 { return false; }
+    if surface.window == 0 || webviews::retiring(surface.window) { return false; }
     let dimensions_changed = surface.frame.width() != frame.width() || surface.frame.height() != frame.height();
     if !surface.region_applied || shape != surface.shape || dimensions_changed {
         surface.region_applied = ensure_shape(surface, shape, frame.width(), frame.height());
@@ -358,6 +375,7 @@ fn show_at(surface: &mut Surface, frame: Frame, shape: Shape, activate: bool) ->
             return false;
         }
         if !visibility(*surface) {
+            webviews::set_visible(surface.window, true);
             ShowWindow(window, if activate { SW_SHOW } else { SW_SHOWNOACTIVATE });
         }
     }
@@ -561,6 +579,7 @@ fn apply_update(session: &mut Session, mut update: Update) -> Vec<(String, u64)>
             slot.panel_returns_to_host = false;
             slot.orb_returns_to_host = false;
             slot.caption_probe = None;
+            slot.surface_states.clear();
             if slot.dock.is_none() {
                 slot.route = "context";
                 slot.view_state = Value::Null;
@@ -995,10 +1014,39 @@ fn compact_route(route: &'static str) -> &'static str {
 }
 
 fn bounded_view_state(value: Value) -> Result<Value, String> {
-    const KEYS: &[&str] = &["filters", "selectedTurn", "scroll", "analytics", "diagnosticTab", "route", "clickSource", "usageView", "costMode", "page"];
+    const KEYS: &[&str] = &["filters", "selectedTurn", "scroll", "analytics", "diagnosticTab", "route", "clickSource", "usageView", "costMode", "page", "surface"];
     let valid = value.as_object().is_some_and(|state| state.len() <= KEYS.len() && state.keys().all(|key| KEYS.contains(&key.as_str())));
     if !valid || value.to_string().len() > 8192 { return Err("view-state-invalid".into()); }
     Ok(value)
+}
+
+#[tauri::command]
+fn gate_surface_state(window: WebviewWindow, shared: State<'_, Shared>, state: Option<Value>, route: Option<String>,
+    host_generation: Option<u64>) -> Result<Value, String> {
+    let label = window.label();
+    let kind = match label.split_once('-').map(|(kind, _)| kind) {
+        Some("panel") => "panel",
+        Some("workspace") => "workspace",
+        Some("companion") => "companion",
+        _ => return Err("unknown-surface".into()),
+    };
+    let route = route.as_deref().map(|route| dock_route(route).ok_or("unknown-route")).transpose()?;
+    let native = window.hwnd().map_err(|_| "viewer-window-unavailable")?.0 as isize;
+    let mut session = shared.session.lock().unwrap();
+    if session.mode != Mode::Daily { return Err("daily-mode-required".into()); }
+    let slot = session.slots.get_mut(alias_for(label)).ok_or("unknown-surface")?;
+    if native == 0 || surface(slot, label).window != native { return Err("viewer-window-unavailable".into()); }
+    if let Some(state) = state {
+        let generation = slot.host.as_ref().map_or(0, |host| host.window_generation);
+        let old_dock = kind != "panel" && slot.dock_origin.is_some()
+            && !same_target(slot.dock_origin.as_ref(), slot.host.as_ref());
+        if host_generation != Some(generation) || old_dock { return Err("source-window-unavailable".into()); }
+        let state = bounded_view_state(state)?;
+        let route = route.or_else(|| dock_route(slot.route));
+        slot.surface_states.insert(kind, SavedSurfaceState { route, state });
+    }
+    Ok(slot.surface_states.get(kind).map_or_else(|| json!({"state":null,"route":null}),
+        |saved| json!({"state":saved.state,"route":saved.route})))
 }
 
 fn scope_view(slot: &Slot, alias: &str, target: Option<&HostTarget>, identity: &Value) -> Value {
@@ -1021,6 +1069,7 @@ fn gate_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
         let value = json!({
             "mode": session.mode.name(), "windowAlias": alias, "status": slot.status,
             "generation": slot.host.as_ref().map_or(0, |host| host.window_generation),
+            "hostGeneration": slot.host.as_ref().map_or(0, |host| host.window_generation),
             "bindingGeneration": slot.binding_generation, "dpi": slot.dpi,
             "visibleSamples": slot.anchor_samples, "maxAnchorErrorDip": slot.anchor_max_dip,
             "expanded": slot.expanded, "webviewVersion": session.webview_version,
@@ -1032,6 +1081,7 @@ fn gate_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
                 "workbenchEnabled": session.mode == Mode::Daily,
                 "summaryPinned": slot.summary_pinned,
                 "viewState": if shown && window.label().starts_with("panel-") { slot.view_state.clone() } else { Value::Null },
+                "surfaceHandoff": slot.handoff_surface == Some("panel"),
                 "scope": scope_view(slot, alias, slot.host.as_ref(), &Value::Null),
                 "companionNeedsSpace": needs_companion_space(slot),
                 "orbNarrow": slot.usable.is_some_and(|bounds| logical_width(bounds, slot.dpi) < 370),
@@ -1085,6 +1135,8 @@ fn gate_m3_snapshot(window: WebviewWindow, shared: State<'_, Shared>, known_deta
         let value = json!({
             "mode": if label.starts_with("companion-") { "companion" } else { "workspace" },
             "route": slot.route, "viewState": slot.view_state,
+            "surfaceHandoff": slot.handoff_surface.is_some_and(|kind| label.split_once('-').is_some_and(|(surface, _)| surface == kind)),
+            "hostGeneration": slot.host.as_ref().map_or(0, |host| host.window_generation),
             "expanded": !slot.dock_collapsed && !needs_companion_space(slot),
             "companionNeedsSpace": needs_companion_space(slot),
             "summaryPinned": slot.summary_pinned, "preferences": session.preferences,
@@ -1201,24 +1253,136 @@ fn can_return_to(host: &HostTarget, fixtures: &[(isize,u32)]) -> bool {
     fixtures.contains(&(host.hwnd, host.pid)) && fixture::is_target(host.hwnd, host.pid)
 }
 
-fn ensure_dock_window(app: &AppHandle, shared: &Shared, alias: &str, kind: DockKind) -> Result<(), String> {
-    {
+async fn dispatch_ui<T: Send + 'static>(
+    app: AppHandle, task: impl FnOnce(&AppHandle) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    let ui = app.clone();
+    app.run_on_main_thread(move || { let _ = send.send(task(&ui)); })
+        .map_err(|_| "viewer-dispatch-unavailable")?;
+    tauri::async_runtime::spawn_blocking(move || receive.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| Err("viewer-dispatch-timeout".into())))
+        .await.map_err(|_| "viewer-dispatch-unavailable".to_owned())?
+}
+
+fn managed_surface<'a>(session: &'a mut Session, alias: &str, kind: &str) -> Option<&'a mut Surface> {
+    match kind {
+        "control" => Some(&mut session.control),
+        "notice" => Some(&mut session.notice),
+        _ => Some(surface_mut(session.slots.get_mut(alias)?, kind)),
+    }
+}
+
+fn ensure_surface(app: &AppHandle, alias: &str, kind: &str) -> Result<Surface, String> {
+    let shared = app.state::<Shared>();
+    let (current, mode) = {
+        let mut session = shared.session.lock().unwrap();
+        let mode = session.mode;
+        let surface = *managed_surface(&mut session, alias, kind).ok_or("unknown-surface")?;
+        (surface, mode)
+    };
+    if current.window != 0 {
+        if webviews::retiring(current.window) { return Err("viewer-opening".into()); }
+        return Ok(current);
+    }
+    let _building = webviews::begin(format!("{kind}-{alias}")).ok_or("viewer-opening")?;
+    // The WebView2 builder pumps the Windows message queue. Do not own a slot
+    // lock during creation and merge any Ready IPC received before it returns.
+    let mut created = create_surface(app, &shared.webview_path, kind, alias, mode)
+        .map_err(|_| "viewer-window-unavailable")?;
+    let mut session = shared.session.lock().unwrap();
+    let saved = managed_surface(&mut session, alias, kind).ok_or("unknown-surface")?;
+    created.ready |= saved.ready;
+    *saved = created;
+    Ok(created)
+}
+
+fn show_decorated(surface: Surface) -> bool {
+    if surface.window == 0 || webviews::retiring(surface.window) { return false; }
+    let handle = hwnd(surface.window);
+    webviews::set_visible(surface.window, true);
+    unsafe { ShowWindow(handle, if IsIconic(handle) != 0 { SW_RESTORE } else { SW_SHOW }); }
+    visibility(surface)
+}
+
+fn open_panel_action(app: &AppHandle, label: &str, route: Option<&'static str>) -> Result<(), String> {
+    let shared = app.state::<Shared>();
+    let alias = alias_for(label);
+    let readiness = {
+        let session = shared.session.lock().unwrap();
+        let slot = session.slots.get(alias).ok_or("unknown-surface")?;
+        session.mode == Mode::Daily && slot.host.is_some() && slot.usable.is_some()
+    };
+    if readiness { ensure_surface(app, alias, "panel")?; }
+    let invalidations = {
         let mut session = shared.session.lock().unwrap();
         let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
-        if dock_surface(slot, kind).window != 0 { return Ok(()); }
-        if slot.dock_creating { return Err("viewer-opening".into()); }
-        slot.dock_creating = true;
-    }
-    // The async Tauri command runs on a separate thread. WebView2 may dispatch
-    // its first IPC while the builder is waiting for the UI thread, so no slot
-    // or service lock is held while creating the window.
-    let created = create_surface(app, &shared.webview_path, kind.label(), alias, Mode::Daily);
-    let mut session = shared.session.lock().unwrap();
-    let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
-    slot.dock_creating = false;
-    let window = created.map_err(|_| "viewer-window-unavailable")?;
-    *dock_surface(slot, kind) = window;
+        let old_route = slot.route;
+        let old_state = slot.view_state.clone();
+        let old_handoff = slot.handoff_surface;
+        slot.handoff_surface = None;
+        if let Some(route) = route {
+            slot.route = route;
+        } else if let Some(saved) = slot.surface_states.get("panel") {
+            if let Some(route) = saved.route { slot.route = route; }
+            slot.view_state = saved.state.clone();
+        }
+        match apply_action(&mut session, label, "open-panel", None) {
+            Ok(invalidations) => invalidations,
+            Err(error) => {
+                let slot = session.slots.get_mut(alias).unwrap();
+                slot.route = old_route;
+                slot.view_state = old_state;
+                slot.handoff_surface = old_handoff;
+                return Err(error);
+            }
+        }
+    };
+    notify_invalidations(app, invalidations);
+    focus_panel(app, alias);
     Ok(())
+}
+
+fn full_update(app: &AppHandle, update: Update) {
+    let shared = app.state::<Shared>();
+    let daily = shared.session.lock().unwrap().mode == Mode::Daily;
+    if daily {
+        for view in &update.windows {
+            if view.dpi == 0 || view.frame.zip(view.work).is_none_or(|(frame, work)| frame.intersect(work).is_none()) { continue; }
+            let alias = &view.target.alias;
+            let _ = ensure_surface(app, alias, "bar");
+            let _ = ensure_surface(app, alias, "orb");
+            let wake_companion = {
+                let session = shared.session.lock().unwrap();
+                let slot = &session.slots[alias];
+                slot.companion.window == 0 && slot.dock == Some(DockKind::Companion)
+                    && same_target(slot.dock_origin.as_ref(), Some(&view.target))
+                    && unsafe { GetForegroundWindow() } as isize == view.target.hwnd
+                    && view.frame.zip(view.work).is_some_and(|(frame, work)| {
+                        frame.intersect(work).and_then(|usable| {
+                            companion_layout(usable, work, view.dpi, slot.dock_collapsed)
+                        }).is_some_and(|frame| !host::obscured(view.target.hwnd, &[], frame))
+                    })
+            };
+            if wake_companion { let _ = ensure_surface(app, alias, "companion"); }
+        }
+    }
+    let abandoned_b = daily && !update.windows.iter().any(|view| view.target.alias == "B");
+    let (changed, release_b) = {
+        let mut session = shared.session.lock().unwrap();
+        let changed = apply_update(&mut session, update);
+        let release_b = abandoned_b.then(|| {
+            let slot = session.slots.get_mut("B").unwrap();
+            clear_transient(slot);
+            clear_dock(slot);
+            slot.surface_states.clear();
+            [slot.bar.window, slot.orb.window, slot.panel.window, slot.workspace.window, slot.companion.window]
+        });
+        (changed, release_b)
+    };
+    notify_invalidations(app, changed);
+    if let Some(release_b) = release_b { release_b.into_iter().for_each(webviews::destroy); }
+    if daily { webviews::reconcile(); }
 }
 
 fn copy_thread_link(source: isize, thread: &str) -> Result<(), String> {
@@ -1360,7 +1524,7 @@ async fn release_action(window: WebviewWindow, shared: State<'_,Shared>, action:
 }
 
 #[tauri::command]
-async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, route: Option<String>, state: Option<Value>) -> Result<Value, String> {
+async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, route: Option<String>, state: Option<Value>, resume: Option<bool>) -> Result<Value, String> {
     let label = window.label();
     let alias = alias_for(label);
     let shared = app.state::<Shared>();
@@ -1423,24 +1587,21 @@ async fn gate_m3_action(window: WebviewWindow, app: AppHandle, action: String, r
             return Err("companion-space-unavailable".into());
         }
     }
-    if let Some(kind) = selected { ensure_dock_window(&app, &shared, alias, kind)?; }
     let route = route.as_deref().map(|route| dock_route(route).ok_or("unknown-route")).transpose()?;
     let state = if action == "pin-archive" { state } else { state.map(bounded_view_state).transpose()? };
     let return_host = host.filter(|host| can_return_to(host, &shared.integration_targets));
-    let (send, receive) = std::sync::mpsc::sync_channel(1);
     let source_label = label.to_owned();
-    let ui = app.clone();
-    app.run_on_main_thread(move || {
-        let result = apply_m3_transition(&ui, &source_label, &action, route, state, return_host, origin, selected);
-        let _ = send.send(result);
-    }).map_err(|_| "viewer-dispatch-unavailable")?;
-    tauri::async_runtime::spawn_blocking(move || receive.recv_timeout(Duration::from_secs(10))
-        .unwrap_or_else(|_| Err("viewer-dispatch-timeout".into())))
-        .await.map_err(|_| "viewer-dispatch-unavailable".to_owned())?
+    dispatch_ui(app, move |ui| {
+        let alias = alias_for(&source_label);
+        if let Some(kind) = selected { ensure_surface(ui, alias, kind.label())?; }
+        if action == "compact" { ensure_surface(ui, alias, "panel")?; }
+        apply_m3_transition(ui, &source_label, &action, route, state, return_host,
+            origin, selected, resume.unwrap_or(false))
+    }).await
 }
 
-fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, route: Option<&'static str>, state: Option<Value>,
-    return_host: Option<HostTarget>, origin: Surface, selected: Option<DockKind>) -> Result<Value,String>
+fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, mut route: Option<&'static str>, mut state: Option<Value>,
+    return_host: Option<HostTarget>, origin: Surface, selected: Option<DockKind>, resume: bool) -> Result<Value,String>
 {
     let shared = app.state::<Shared>();
     let alias = alias_for(label);
@@ -1462,13 +1623,15 @@ fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, route: Option
                     let kind = selected.unwrap();
                     let target = return_host.filter(|host| same_target(Some(host), slot.host.as_ref())).ok_or("source-window-unavailable")?;
                     let usable = slot.usable.ok_or("source-window-unavailable")?;
+                    if resume {
+                        if let Some(saved) = slot.surface_states.get(kind.label()) {
+                            route = saved.route.or(route);
+                            state = Some(saved.state.clone());
+                        }
+                    }
                     let target_window = *dock_surface(slot, kind);
                     let opened = if kind == DockKind::Workspace {
-                        unsafe {
-                            let handle = hwnd(target_window.window);
-                            ShowWindow(handle, if IsIconic(handle) != 0 { SW_RESTORE } else { SW_SHOW });
-                        }
-                        visibility(target_window)
+                        show_decorated(target_window)
                     } else {
                         let frame = companion_frame(usable, slot.dock_work.unwrap_or(usable), slot.dpi, false).ok_or("companion-space-unavailable")?;
                         show_at(dock_surface(slot, kind), frame, Shape::Plain, true)
@@ -1521,6 +1684,9 @@ fn apply_m3_transition(app: &AppHandle, label: &str, action: &str, route: Option
                 "toggle-summary" => { slot.summary_pinned = !slot.summary_pinned; }
                 "navigate" | "save-state" => {}
                 _ => return Err("unknown-viewer-action".into()),
+            }
+            if let Some(kind) = target_label {
+                slot.handoff_surface = (!resume && state.is_some()).then_some(kind);
             }
             if let Some(route) = route { slot.route = route; }
             if let Some(state) = state { slot.view_state = state; }
@@ -1829,10 +1995,17 @@ fn apply_action(session: &mut Session, label: &str, action: &str, coordinates: O
 }
 
 #[tauri::command]
-fn gate_action(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>, action: String,
+async fn gate_action(window: WebviewWindow, app: AppHandle, action: String,
     x: Option<f64>, y: Option<f64>) -> Result<(), String> {
+    dispatch_ui(app, move |ui| apply_surface_action(ui, window, &action, x.zip(y))).await
+}
+
+fn apply_surface_action(app: &AppHandle, window: WebviewWindow, action: &str,
+    coordinates: Option<(f64,f64)>) -> Result<(), String> {
     if action == "exit" { app.exit(0); return Ok(()); }
     if action == "close-panel" && window.label() == "panel-standalone" { app.exit(0); return Ok(()); }
+    if action == "open-panel" { return open_panel_action(app, window.label(), None); }
+    let shared = app.state::<Shared>();
     if action == "resume-collection" {
         let session = shared.session.lock().unwrap();
         if session.mode != Mode::Daily || !window.label().starts_with("panel-") || session.slots.get(alias_for(window.label()))
@@ -1855,17 +2028,14 @@ fn gate_action(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>,
                 .then(|| (slot.orb.frame, slot.dpi, slot.dock_work.unwrap_or(slot.usable.unwrap_or(slot.orb.frame))))
         }).flatten();
         if action == "orb-hide" && notice.is_none() { return Err("viewer-not-active".into()); }
-        let invalidations = apply_action(&mut session, window.label(), &action, x.zip(y))?;
+        let invalidations = apply_action(&mut session, window.label(), action, coordinates)?;
         if action == "orb-show" { hide_orb_notice(&mut session); }
         (invalidations, notice)
     };
-    notify_invalidations(&app, invalidations);
-    if let Some((orb, dpi, work)) = notice { show_orb_notice(&app, &shared, orb, dpi, work); }
+    notify_invalidations(app, invalidations);
+    if let Some((orb, dpi, work)) = notice { show_orb_notice(app, orb, dpi, work); }
     if action == "toggle-orb" && window.hwnd().is_ok_and(|native| unsafe { GetForegroundWindow() } as isize == native.0 as isize) {
         let _ = window.as_ref().set_focus();
-    }
-    if action == "open-panel" {
-        focus_panel(&app, alias_for(window.label()));
     }
     if action == "ready" && !shared.ready_path.is_file() {
         let _ = std::fs::write(&shared.ready_path, b"ready");
@@ -1882,27 +2052,15 @@ fn focus_panel(app: &AppHandle, alias: &str) {
 }
 
 #[tauri::command]
-fn gate_navigate(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>, route: String) -> Result<(), String> {
+async fn gate_navigate(window: WebviewWindow, app: AppHandle, route: String) -> Result<(), String> {
     let route = ["context", "quota", "tokens", "speed", "models", "requests", "cli", "settings", "more", "orb-menu", "history", "cache"]
         .into_iter().find(|&allowed| allowed == route).ok_or("unknown-route")?;
-    let alias = alias_for(window.label());
-    let invalidations = {
-        let mut session = shared.session.lock().unwrap();
-        if session.mode != Mode::Daily { return Err("daily-mode-required".into()); }
-        let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
-        let old_route = slot.route;
-        slot.route = route;
-        match apply_action(&mut session, window.label(), "open-panel", None) {
-            Ok(invalidations) => invalidations,
-            Err(error) => {
-                session.slots.get_mut(alias).unwrap().route = old_route;
-                return Err(error);
-            }
+    dispatch_ui(app, move |ui| {
+        if ui.state::<Shared>().session.lock().unwrap().mode != Mode::Daily {
+            return Err("daily-mode-required".into());
         }
-    };
-    notify_invalidations(&app, invalidations);
-    focus_panel(&app, alias);
-    Ok(())
+        open_panel_action(ui, window.label(), Some(route))
+    }).await
 }
 
 #[tauri::command]
@@ -1923,9 +2081,9 @@ fn gate_preferences(app: AppHandle, shared: State<'_, Shared>, patch: Value) -> 
 }
 
 fn show_control(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window("control-A") {
-        let _ = window.unminimize();
-        let _ = window.show();
+    let Ok(control) = ensure_surface(app, "A", "control") else { return; };
+    if show_decorated(control) {
+        let Some(window) = app.get_webview_window("control-A") else { return; };
         let _ = window.set_focus();
         let _ = window.as_ref().set_focus();
         let _ = window.eval("window.dispatchEvent(new Event('ccv-control-opened'));");
@@ -1937,8 +2095,10 @@ fn hide_orb_notice(session: &mut Session) {
     hide(session.notice);
 }
 
-fn show_orb_notice(app: &AppHandle, shared: &Shared, orb: Frame, dpi: u32, work: Frame) {
+fn show_orb_notice(app: &AppHandle, orb: Frame, dpi: u32, work: Frame) {
     if work.width() <= 0 || work.height() <= 0 { return; }
+    if ensure_surface(app, "A", "notice").is_err() { return; }
+    let shared = app.state::<Shared>();
     let width = work.width().min(dip(270,dpi));
     let height = work.height().min(dip(76,dpi));
     let left = (orb.left + (orb.width() - width) / 2).clamp(work.left, work.right - width);
@@ -2003,37 +2163,36 @@ async fn gate_control_action(window: WebviewWindow, app: AppHandle, action: Stri
     if label == "notice-A" && !matches!(action.as_str(), "restore-orb" | "close") { return Err("unknown-viewer-action".into()); }
     match action.as_str() {
         "resume" => shared.services.resume(),
-        "restore-orb" => gate_preferences(app.clone(), shared, json!({"orbVisible":true})).map(|_| ()),
-        "restore-bar" => gate_preferences(app.clone(), shared, json!({"barMode":"complete"})).map(|_| ()),
+        "restore-orb" => dispatch_ui(app, |ui| gate_preferences(ui.clone(), ui.state(), json!({"orbVisible":true})).map(|_| ())).await,
+        "restore-bar" => dispatch_ui(app, |ui| gate_preferences(ui.clone(), ui.state(), json!({"barMode":"complete"})).map(|_| ())).await,
         "close" => {
-            let mut session = shared.session.lock().unwrap();
-            if label == "notice-A" { hide_orb_notice(&mut session); }
-            else { hide(session.control); }
-            Ok(())
+            let notice = label == "notice-A";
+            dispatch_ui(app, move |ui| {
+                let state = ui.state::<Shared>();
+                let mut session = state.session.lock().unwrap();
+                if notice { hide_orb_notice(&mut session); }
+                else { hide(session.control); }
+                Ok(())
+            }).await
         }
         "workspace" | "settings" => {
-            let route = if action == "settings" { "settings" } else { "context" };
+            let route = (action == "settings").then_some("settings");
             let alias = {
                 let session = shared.session.lock().unwrap();
                 session.slots.iter().filter(|(_, slot)| slot.usable.is_some())
                     .max_by_key(|(_, slot)| same_target(slot.host.as_ref(), session.last_daily_host.as_ref()))
                     .map(|(alias, _)| alias.clone()).unwrap_or_else(|| "A".to_owned())
             };
-            ensure_dock_window(&app, &shared, &alias, DockKind::Workspace)?;
-            let ui = app.clone();
-            let (send, receive) = std::sync::mpsc::sync_channel(1);
-            app.run_on_main_thread(move || {
-                let _ = send.send(open_control_workspace(&ui, &alias, route));
-            }).map_err(|_| "viewer-dispatch-unavailable")?;
-            tauri::async_runtime::spawn_blocking(move || receive.recv_timeout(Duration::from_secs(10))
-                .unwrap_or_else(|_| Err("viewer-dispatch-timeout".into())))
-                .await.map_err(|_| "viewer-dispatch-unavailable".to_owned())?
+            dispatch_ui(app, move |ui| {
+                ensure_surface(ui, &alias, "workspace")?;
+                open_control_workspace(ui, &alias, route)
+            }).await
         }
         _ => Err("unknown-viewer-action".into()),
     }
 }
 
-fn open_control_workspace(app: &AppHandle, alias: &str, route: &'static str) -> Result<(), String> {
+fn open_control_workspace(app: &AppHandle, alias: &str, route: Option<&'static str>) -> Result<(), String> {
     let shared = app.state::<Shared>();
     let invalidations = {
         let mut session = shared.session.lock().unwrap();
@@ -2042,11 +2201,18 @@ fn open_control_workspace(app: &AppHandle, alias: &str, route: &'static str) -> 
         let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
         let workspace = slot.workspace;
         let handle = hwnd(workspace.window);
-        unsafe { ShowWindow(handle, if IsIconic(handle) == 0 { SW_SHOW } else { SW_RESTORE }); }
-        if !visibility(workspace) { return Err("viewer-window-unavailable".into()); }
+        if !show_decorated(workspace) { return Err("viewer-window-unavailable".into()); }
         clear_transient(slot);
         hide(slot.companion);
-        slot.route = route;
+        slot.handoff_surface = None;
+        if let Some(route) = route {
+            slot.route = route;
+        } else if let Some(saved) = slot.surface_states.get("workspace") {
+            slot.route = saved.route.unwrap_or("context");
+            slot.view_state = saved.state.clone();
+        } else {
+            slot.route = "context";
+        }
         slot.dock = Some(DockKind::Workspace);
         slot.dock_origin = slot.host.clone().filter(|host| slot.usable.is_some() && can_return_to(host, &shared.integration_targets));
         slot.dock_collapsed = false;
@@ -2135,7 +2301,8 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
     let notice = kind == "notice";
     let decorated = standalone || workspace || control;
     let label = format!("{kind}-{alias}");
-    let script = format!("window.CCV_GATE = {};", json!({"surface": kind, "windowAlias": alias}));
+    let script = format!("window.CCV_GATE = {};window.CCV_SURFACE_VISIBLE={};",
+        json!({"surface": kind, "windowAlias": alias}), !daily);
     let (width, height) = match kind {
         "bar" => (if daily { 338 } else { BAR_WIDTH }, BAR_HEIGHT),
         "orb" => if daily { (144,144) } else { (ORB_EDGE, ORB_EDGE) },
@@ -2146,6 +2313,8 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
         _ => if daily { (484,DAILY_PANEL_HEIGHT) } else { (PANEL_WIDTH, PANEL_HEIGHT) },
     };
     let page = if control || notice { "control.html" } else if dock { "workbench.html" } else if daily { "daily.html" } else { "index.html" };
+    let page_loaded = Arc::new(AtomicBool::new(false));
+    let load_status = page_loaded.clone();
     let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
         .title(if daily { "Codex Context Viewer" } else if standalone { "Codex Context Viewer M1 Gate" } else { "Context Viewer gate surface" })
         .data_directory(folder.to_owned())
@@ -2159,13 +2328,27 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
         .skip_taskbar(!decorated)
         .visible(standalone)
         .devtools(false)
+        .on_page_load(move |window, page| {
+            if daily && page.event() == tauri::webview::PageLoadEvent::Finished {
+                if let Ok(number) = window.hwnd() {
+                    let number = hwnd(number.0 as isize);
+                    let visible = unsafe { IsWindowVisible(number) != 0 && IsIconic(number) == 0 };
+                    webviews::notify_page(&window, visible);
+                    load_status.store(true, Ordering::Release);
+                }
+            }
+        })
         .on_navigation(|url| url.scheme() == "tauri" || (
             matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost")
         ));
+    let builder = if let Some(environment) = webviews::environment() {
+        builder.with_environment(environment)
+    } else { builder };
     let window = if workspace { builder.min_inner_size(624., 520.).center().build()? }
         else if control { builder.center().build()? }
         else { builder.build()? };
     let number = window.hwnd()?.0 as isize;
+    webviews::register(&window, number, daily, page_loaded)?;
     if matches!(kind,"bar" | "orb" | "notice") {
         unsafe {
             let native = hwnd(number);
@@ -2173,30 +2356,36 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
             SetWindowLongPtrW(native, GWL_EXSTYLE, styles | (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW) as isize);
         }
     }
-    if dock {
+    if daily {
         let app = app.clone();
         let alias = alias.to_owned();
-        window.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+        let kind = kind.to_owned();
+        window.on_window_event(move |event| match event {
+            tauri::WindowEvent::Destroyed => {
+                webviews::forget(number);
+                let shared = app.state::<Shared>();
+                let mut session = shared.session.lock().unwrap();
+                if let Some(current) = managed_surface(&mut session, &alias, &kind) {
+                    if current.window == number { *current = Surface::default(); }
+                }
+            }
+            tauri::WindowEvent::CloseRequested { api, .. } if dock || control => {
                 api.prevent_close();
                 let shared = app.state::<Shared>();
                 let changed = {
                     let mut session = shared.session.lock().unwrap();
-                    if let Some(slot) = session.slots.get_mut(&alias) { clear_dock(slot); }
-                    let update = session.last.clone();
-                    apply_update(&mut session, update)
+                    if control {
+                        hide(session.control);
+                        Vec::new()
+                    } else {
+                        if let Some(slot) = session.slots.get_mut(&alias) { clear_dock(slot); }
+                        let update = session.last.clone();
+                        apply_update(&mut session, update)
+                    }
                 };
                 notify_invalidations(&app, changed);
             }
-        });
-    } else if control {
-        let window = window.clone();
-        let events = window.clone();
-        events.on_window_event(move |event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
-            }
+            _ => {}
         });
     }
     Ok(Surface { window: number, ..Surface::default() })
@@ -2356,11 +2545,15 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
             integration_targets: integration_targets.clone() })
         .invoke_handler(tauri::generate_handler![gate_snapshot, gate_action, gate_rendered, gate_pin, gate_unpin,
             gate_navigate, gate_preferences, gate_pin_recent, gate_search_sessions, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
-            gate_control_snapshot, gate_control_action,
+            gate_control_snapshot, gate_control_action, gate_surface_state,
             gate_m3_snapshot, gate_m3_analytics, gate_m3_archive_preview, gate_m3_action, gate_m3_fixture_ack, release_state, release_action])
         .setup(move |app| {
             let aliases: &[&str] = if mode == Mode::Standalone { &["standalone"] } else { &["A", "B"] };
-            let surfaces: &[&str] = if mode == Mode::Standalone { &["panel"] } else { &["bar", "orb", "panel"] };
+            let surfaces: &[&str] = match mode {
+                Mode::Standalone => &["panel"],
+                Mode::Daily => &[],
+                _ => &["bar", "orb", "panel"],
+            };
             for &alias in aliases {
                 setup_session.lock().unwrap().slots.insert(alias.into(), Slot {
                     status: if mode == Mode::Standalone { "standalone" } else { "waiting" },
@@ -2392,8 +2585,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
                                 update.content_windows.extend(previous.content_windows);
                             }
                             let _ = app_handle.run_on_main_thread(move || {
-                                let changed = apply_update(&mut state.lock().unwrap(), update);
-                                notify_invalidations(&ui, changed);
+                                full_update(&ui, update);
                             });
                         }
                         WatchUpdate::Track(tracking) => {
@@ -2416,13 +2608,12 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
                 start_fixture(app.handle().clone(), setup_session.clone(), hosts);
             }
             if mode == Mode::Daily {
-                let control = create_surface(app.handle(), &folder, "control", "A", mode)?;
-                let notice = create_surface(app.handle(), &folder, "notice", "A", mode)?;
                 if !integration { create_tray(app.handle())?; }
-                let mut session = setup_session.lock().unwrap();
-                session.control = control;
-                session.notice = notice;
-                session.daily_tray_ready = !integration;
+                setup_session.lock().unwrap().daily_tray_ready = !integration;
+                // Daily mode is ready to follow, including before a host is
+                // present. It must not need a hidden WebView to signal that.
+                let shared = app.state::<Shared>();
+                crate::m3_cli::atomic_text(&shared.ready_path, "ready")?;
             }
             if integration {
                 let show = gate_show.clone().ok_or("fixture-control-path-unavailable")?;
@@ -2490,6 +2681,9 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
         })
         .build(tauri::generate_context!())?;
     app.run(move |handle, event| {
+        if let RunEvent::ExitRequested { code: None, api, .. } = &event {
+            if mode == Mode::Daily { api.prevent_exit(); }
+        }
         if matches!(event, RunEvent::Exit) {
             shutdown.store(true, Ordering::Release);
             for path in [collection_on_exit.as_ref(),follow_on_exit.as_ref()].into_iter().flatten() {
@@ -2497,6 +2691,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
             }
             let released = watcher.lock().unwrap().take().map_or(true, |mut watch| watch.stop());
             let shared = handle.state::<Shared>();
+            webviews::shutdown();
             let daily_recent_count = if mode == Mode::Daily {
                 shared.services.recent_sessions().as_array().map_or(0, Vec::len)
             } else { 0 };
@@ -2524,8 +2719,14 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
         let Some(&(owned_hwnd, owned_pid)) = hosts.first() else { app.exit(1); return; };
         let ready = until(7000, || {
             let state = session.lock().unwrap();
-            state.slots.get("A").is_some_and(|slot| slot.panel.ready && slot.host.as_ref()
-                .is_some_and(|target| target.hwnd == owned_hwnd && target.pid == owned_pid))
+            state.slots.get("A").is_some_and(|slot| slot.bar.ready && slot.orb.ready && slot.host.as_ref()
+                .is_some_and(|target| target.hwnd == owned_hwnd && target.pid == owned_pid)
+                && [slot.panel, slot.workspace, slot.companion].iter().all(|surface| surface.window == 0))
+                && state.slots.get("B").is_some_and(|slot| {
+                    [slot.panel, slot.workspace, slot.companion].iter().all(|surface| surface.window == 0)
+                        && (hosts.len() > 1 || (slot.bar.window == 0 && slot.orb.window == 0))
+                })
+                && state.control.window == 0 && state.notice.window == 0
         });
         fixture_result(&session,"m3-owned-window-registered","A",ready);
         let focused = ready && until(1100, || fixture::activate_owned(owned_hwnd,owned_pid));
@@ -2534,14 +2735,14 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
         if !focused { app.exit(1); return; }
 
         let expected_state = json!({"filters":{"source":"cli"},"selectedTurn":"owned-turn","scroll":{"tokens":42}});
-        let open_session = session.clone();
+        let open_ui = app.clone();
         if app.run_on_main_thread(move || {
-            let _ = apply_action(&mut open_session.lock().unwrap(), "bar-A", "open-panel", None);
+            let _ = open_panel_action(&open_ui, "bar-A", None);
         }).is_err() { app.exit(1); return; }
         let compact_open = until(1800, || {
             let state = session.lock().unwrap();
             let slot = &state.slots["A"];
-            slot.panel_open && visibility(slot.panel) && fixture::foreground() == slot.panel.window
+            slot.panel_open && slot.panel.ready && visibility(slot.panel) && fixture::foreground() == slot.panel.window
         });
         fixture_result(&session,"m3-compact-open","A",compact_open);
         note(if compact_open { "compact shown" } else { "compact unavailable" });
@@ -2613,14 +2814,9 @@ fn start_m3_fixture(app: AppHandle, session: Arc<Mutex<Session>>, hosts: Vec<(is
         });
         fixture_result(&session,"m3-returns-to-exact-owned-host","A",restored);
         note(if restored { "returned to owned host" } else { "return focus unavailable" });
-        let fixture_session = session.clone();
         let fixture_ui = app.clone();
         let reopened = restored && app.run_on_main_thread(move || {
-            let opened = apply_action(&mut fixture_session.lock().unwrap(), "bar-A", "open-panel", None);
-            if let Ok(invalidations) = opened {
-                notify_invalidations(&fixture_ui, invalidations);
-                focus_panel(&fixture_ui, "A");
-            }
+            let _ = open_panel_action(&fixture_ui, "bar-A", None);
         }).is_ok() && until(1500, || fixture::foreground() == session.lock().unwrap().slots["A"].panel.window)
             && send("panel", "companion", None, None) && until(2000, || fixture::foreground() == session.lock().unwrap().slots["A"].companion.window);
         let closed = reopened && send("companion","close-companion",None,None) && until(1500, || {

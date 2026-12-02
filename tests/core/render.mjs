@@ -35,7 +35,7 @@ const windows = [
 ];
 const pricing = {source:"OpenAI",version:"2026-12-01-standard",estimated:true,currency:"USD",inputUsdPerMillion:2,cachedInputUsdPerMillion:.1,outputUsdPerMillion:10};
 const fixture = {
-  mode:"daily", status:"visible", surfaceVisible:true, dpi:96, barMode:"complete", route:"context", expanded:false, hostTheme:"light", workbenchEnabled:true, scope:{bound:true},
+  mode:"daily", status:"visible", surfaceVisible:true, dpi:96, barMode:"complete", route:"context", expanded:false, hostTheme:"light", hostGeneration:7, workbenchEnabled:true, scope:{bound:true},
   preferences:{theme:"system",locale:"zh-CN",barMode:"complete",orbVisible:true,orbPosition:null,quotaPeriod:"auto",usageView:"tokens"},
   recent:[{id:target,label:"Viewer 演示对话",preview:"查看 … 中的结果",sampledAt:sample}],
   ledger:{source:"rollout",coverage:"complete",accounts:[{id:"local-account",label:"本机账号 1"}],requests,sampledAt:sample,inflight:[],pricing},
@@ -53,6 +53,7 @@ async function open(surface, width, height, route="context", overrides={}) {
     window.CCV_GATE = {surface, windowAlias:overrides.windowAlias ?? "A"};
     const state = structuredClone(fixture);
     window.fixtureState = state;
+    window.savedSurface = overrides.savedSurface ?? null;
     state.route = route;
     Object.assign(state,overrides);
     window.calls = [];
@@ -63,6 +64,10 @@ async function open(surface, width, height, route="context", overrides={}) {
     window.CCV_PREVIEW = {invoke: async (command, payload) => {
       window.calls.push([command,payload]);
       if (command === "gate_snapshot") return structuredClone(state);
+      if (command === "gate_surface_state") {
+        if (payload?.state) window.savedSurface = structuredClone(payload);
+        return structuredClone(window.savedSurface);
+      }
       if (command === "gate_navigate") {state.route = payload.route;state.expanded=false;}
       if (command === "gate_preferences") { Object.assign(state.preferences,payload.patch); return structuredClone(state.preferences); }
       if (command === "gate_action" && payload.action === "toggle-orb") state.expanded = !state.expanded;
@@ -328,6 +333,36 @@ try {
     await responsive.context().close();
   }
   pass("panel-widths","355、440、480、520px 与三语双主题 484px，展开精确金额后仍无横向滚动");
+
+  const paused = await open("panel",484,520,"requests");
+  await paused.locator('[data-filter="sort"]').selectOption('tokens');
+  await paused.locator('[data-action="next-page"]').click();
+  const pausedAt = await paused.evaluate(() => {
+    document.querySelector('.m2-panel-scroll').scrollTop = 180;
+    window.CCV_SURFACE_VISIBLE = false;
+    window.dispatchEvent(new CustomEvent('ccv-surface-visibility',{detail:false}));
+    return window.calls.filter(([command])=>command==='gate_snapshot').length;
+  });
+  await paused.waitForTimeout(650);
+  assert.equal(await paused.evaluate(()=>window.calls.filter(([command])=>command==='gate_snapshot').length),pausedAt,
+    'A natively hidden compact panel stops invoking its periodic snapshot.');
+  const savedSurface = await paused.evaluate(()=>window.savedSurface);
+  assert.equal(savedSurface?.hostGeneration,7);
+  assert.equal(savedSurface?.state?.filters?.sort,'tokens');
+  assert.equal(savedSurface?.state?.scroll?.requests,180);
+  await paused.evaluate(() => {
+    window.CCV_SURFACE_VISIBLE = true;
+    window.dispatchEvent(new CustomEvent('ccv-surface-visibility',{detail:true}));
+  });
+  await paused.waitForFunction(count=>window.calls.filter(([command])=>command==='gate_snapshot').length>count,pausedAt);
+  await paused.context().close();
+  const rebuiltPanel = await open("panel",484,520,"requests",{savedSurface});
+  await rebuiltPanel.waitForFunction(()=>document.querySelector('[data-filter="sort"]')?.value==='tokens'
+    && document.querySelector('.m2-panel-scroll')?.scrollTop===180);
+  assert.equal(await rebuiltPanel.locator('.m2-records > li').count(),requests.length);
+  await rebuiltPanel.context().close();
+  pass("compact-lifecycle","隐藏立即停止快照，恢复立即取数，重新挂载保留筛选、分页和滚动位置");
+
   const control = await browser.newPage({viewport:{width:366,height:336}});
   control.on('pageerror',error=>errors.push(error.message));
   await control.route('**/*', entry=>entry.request().url().startsWith(new URL(url).origin) ? entry.continue() : entry.abort());

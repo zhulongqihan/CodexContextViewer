@@ -69,7 +69,7 @@ const requests=Array.from({length:12},(_,i)=>({
 }));
 const speed=trend.map(row=>({turn:row.turn,latencyMs:row.latencyMs,tokensPerSecond:95+row.turn*2,timeToFirstTokenMs:490,basis:"client-observed-turn"}));
 const fixture={
-  mode:"workspace",expanded:true,route:"context",summaryPinned:false,scope:{alias:"A",windowGeneration:1,bindingGeneration:5,bound:true,status:"bound",paneScope:"unknown"},
+  mode:"workspace",expanded:true,route:"context",summaryPinned:false,hostGeneration:1,scope:{alias:"A",windowGeneration:1,bindingGeneration:5,bound:true,status:"bound",paneScope:"unknown"},
   preferences:{theme:"light",locale:"zh-CN"},hostTheme:"light",viewState:{filters:{},scroll:{},selectedTurn:null},
   identity:{status:"bound",threadId:"11111111-1111-4111-8111-111111111111",rolloutRevision:1,bindingGeneration:5,usage:{contextTokens:118660,contextWindow:275000,totalTokens:201442,inputTokens:47420,cachedInputTokens:12700,outputTokens:5810,sampledAt:date(17)},
     activity:{model:"gpt-6.2-sol",requests,totals:{inputTokens:47420,cachedInputTokens:12700,outputTokens:5810,totalTokens:53230,estimatedUsd:.5321,cacheSavingsUsd:.09506,pricedRequests:11,unpricedRequests:1,missingRateRequests:1,requests:12},pricing:{version:"2026-12-01-standard"},speed:speed.at(-1),speedSamples:speed,
@@ -92,15 +92,32 @@ async function openPage(options={}) {
     window.CCV_GATE={surface:state.mode,windowAlias:"A"};
     window.ccvFixture=state;
     window.ccvCalls=[];
+    window.savedSurface=options.savedSurface??null;
+    let cacheReady=!options.coldArchive;
+    window.makeArchiveCacheReady=()=>{ cacheReady=true; };
     window.CCV_PREVIEW={invoke:async(command,payload)=>{
       window.ccvCalls.push({command,payload});
       if(command==="gate_m3_snapshot") return structuredClone(state);
+      if(command==="gate_surface_state"){
+        if(payload?.state)window.savedSurface=structuredClone(payload);
+        return structuredClone(window.savedSurface);
+      }
       if(command==="gate_m3_analytics"){
         const threadId="22222222-2222-4222-8222-222222222222";
-        if(payload.query.route==="insights")return {revision:3,archive:{items:[{threadId,project:"历史示例",preview:"合成预览",model:"demo",sampledAt:"2026-11-30T21:00:00Z",totals:{totalTokens:0}}],page:1,count:1,lastPage:1}};
+        if(payload.query.route==="insights"){
+          const response={revision:3,archive:{items:[{threadId,project:"历史示例",preview:"合成预览",model:"demo",sampledAt:"2026-11-30T21:00:00Z",totals:{totalTokens:0}}],page:1,count:1,lastPage:1}};
+          if(!cacheReady && options.delayArchiveQuery) return new Promise(resolve=>{
+            window.finishArchiveQuery=()=>{ cacheReady=true; resolve(response); };
+          });
+          if(!cacheReady) return {loading:true};
+          return response;
+        }
         return {revision:1};
       }
-      if(command==="gate_m3_archive_preview")return {project:"历史示例",preview:"合成预览",model:"demo",sampledAt:"2026-11-30T21:00:00Z",totals:{totalTokens:0}};
+      if(command==="gate_m3_archive_preview"){
+        if(!cacheReady) throw new Error("local-session-not-found");
+        return {project:"历史示例",preview:"合成预览",model:"demo",sampledAt:"2026-11-30T21:00:00Z",totals:{totalTokens:0}};
+      }
       if(command==="gate_m3_action"){
         const {action,route,state:update}=payload;
         if(action==="navigate"){state.route=route; if(update) state.viewState=structuredClone(update);}
@@ -120,7 +137,9 @@ async function openPage(options={}) {
     }};
   },{fixture,options});
   await page.goto(url);
-  await page.waitForSelector(options.state?.scope?.bound === false ? ".wb-missing h2" : ["requests","tokens"].includes(options.state?.route) ? ".wb-handoff h2" : "#wb-module-overview");
+  const readySelector = options.state?.scope?.bound === false ? ".wb-missing h2"
+    : options.state?.route === "insights" ? ".wb-analytics-mount" : ["requests","tokens"].includes(options.state?.route) ? ".wb-handoff h2" : "#wb-module-overview";
+  await page.waitForSelector(readySelector);
   return page;
 }
 async function screenshot(page,name,locator) {
@@ -312,6 +331,18 @@ try {
   await transfer.locator('[data-action="compact"]').click();
   assert.equal(await transfer.evaluate(()=>window.ccvCalls.some(({payload})=>payload?.action==="compact" && payload.route==="requests" && payload.state.usageView==="requests" && payload.state.page===20 && payload.state.filters.sort==="duration" && payload.state.selectedTurn==="7")),true);
   pass("same-route-handoff","请求路由、筛选、分页和轮次保留至浮层返回。");
+  const explicitTransfer=await openPage({
+    state:{route:"requests",surfaceHandoff:true,viewState:{filters:{sort:"duration"}}},
+    savedSurface:{route:"requests",state:{filters:{sort:"cost"}}},
+  });
+  assert.equal(await explicitTransfer.locator('.wb-handoff [data-filter="sort"]').inputValue(),"duration",
+    "An explicit handoff overrides the remembered state for the destination window.");
+  await explicitTransfer.evaluate(()=>{
+    window.ccvFixture.viewState={filters:{sort:"tokens"}};
+    window.dispatchEvent(new Event('ccv-m3-opened'));
+  });
+  await explicitTransfer.waitForFunction(()=>document.querySelector('.wb-handoff [data-filter="sort"]')?.value==='tokens');
+  await explicitTransfer.close();
 
   const side=await openPage({viewport:{width:484,height:760},state:{mode:"companion",preferences:{theme:"dark",locale:"en"}}});
   const columns=await side.locator(".wb-grid").evaluate(el=>getComputedStyle(el).gridTemplateColumns.split(" ").length);
@@ -370,6 +401,63 @@ try {
   await page.waitForFunction(()=>window.ccvFixture.identity.status==="pinned");
   assert.equal(await page.evaluate(()=>window.ccvFixture.identity.threadId),"22222222-2222-4222-8222-222222222222");
   pass("archive-preview","只读预览独立保留跟随，点击固定才切换身份。");
+
+  const restoreArchive = {state:{route:"insights"},coldArchive:true,
+    savedSurface:{route:"insights",state:{surface:{archiveId:"22222222-2222-4222-8222-222222222222"}}}};
+  const coldArchive=await openPage(restoreArchive);
+  assert.equal(await coldArchive.evaluate(()=>window.ccvCalls.filter(call=>call.command==="gate_m3_archive_preview").length),0,
+    "A restored archive waits for the analytics cache before requesting the detail.");
+  await coldArchive.evaluate(()=>window.makeArchiveCacheReady());
+  await coldArchive.getByRole("dialog",{name:"会话预览"}).getByText("历史示例",{exact:true}).waitFor();
+  assert.equal(await coldArchive.evaluate(()=>window.ccvCalls.filter(call=>call.command==="gate_m3_archive_preview").length),1);
+  await coldArchive.close();
+  const abandonedArchive=await openPage({...restoreArchive,delayArchiveQuery:true});
+  await abandonedArchive.locator('.wb-nav [data-value="context"]').click();
+  await abandonedArchive.locator('#wb-module-overview').waitFor();
+  await abandonedArchive.evaluate(()=>window.finishArchiveQuery());
+  assert.equal(await abandonedArchive.getByRole("dialog",{name:"会话预览"}).count(),0);
+  assert.equal(await abandonedArchive.evaluate(()=>window.ccvCalls.some(call=>call.command==="gate_m3_archive_preview")),false);
+  await abandonedArchive.close();
+  pass("archive-cold-restore","缓存重新加载后恢复档案预览，已切页时丢弃迟到响应。");
+
+  const lifecycle=await openPage({viewport:{width:1240,height:700}});
+  const traceFilter=lifecycle.locator('#wb-module-trace input[data-filter="traceSearch"]');
+  await traceFilter.fill('合成');
+  const detail=lifecycle.locator('#wb-module-anatomy details[data-tree-key="tool"]');
+  await detail.locator('summary').click();
+  await lifecycle.evaluate(()=>{
+    document.querySelector('.wb-scroll').scrollTop=170;
+    window.CCV_SURFACE_VISIBLE=false;
+    window.dispatchEvent(new CustomEvent('ccv-surface-visibility',{detail:false}));
+  });
+  const savedSurface=await lifecycle.evaluate(()=>window.savedSurface);
+  assert.equal(savedSurface?.hostGeneration,1);
+  assert.equal(savedSurface?.state?.filters?.traceSearch,'合成');
+  const rebuilt=await openPage({viewport:{width:1240,height:700},savedSurface});
+  await rebuilt.waitForFunction(()=>document.querySelector('#wb-module-trace input[data-filter="traceSearch"]')?.value==='合成'
+    && document.querySelector('#wb-module-anatomy details[data-tree-key="tool"]')?.open
+    && document.querySelector('.wb-scroll')?.scrollTop===170);
+  await rebuilt.locator('.wb-nav button[data-value="insights"]').click();
+  await rebuilt.locator('[data-preview-thread]').waitFor();
+  const counts=await rebuilt.evaluate(()=>{
+    window.CCV_SURFACE_VISIBLE=false;
+    window.dispatchEvent(new CustomEvent('ccv-surface-visibility',{detail:false}));
+    return ['gate_m3_snapshot','gate_m3_analytics'].map(name=>window.ccvCalls.filter(call=>call.command===name).length);
+  });
+  await rebuilt.waitForTimeout(2100);
+  assert.deepEqual(await rebuilt.evaluate(()=>['gate_m3_snapshot','gate_m3_analytics']
+    .map(name=>window.ccvCalls.filter(call=>call.command===name).length)),counts,
+    'A natively hidden workbench stops both snapshot and analytics polling.');
+  await rebuilt.evaluate(()=>{
+    window.CCV_SURFACE_VISIBLE=true;
+    window.dispatchEvent(new CustomEvent('ccv-surface-visibility',{detail:true}));
+  });
+  await rebuilt.waitForFunction(expected=>['gate_m3_snapshot','gate_m3_analytics'].every((name,index)=>
+    window.ccvCalls.filter(call=>call.command===name).length>expected[index]),counts,{timeout:800});
+  await lifecycle.close();
+  await rebuilt.close();
+  pass("workbench-lifecycle","隐藏停止全部轮询，重新挂载复原筛选、分类展开与滚动位置，显示后立即恢复取数。");
+
   assert.deepEqual(errors,[],"Production renderer generated no JS exceptions.");
   process.stdout.write(JSON.stringify({scope:"M3-workbench-renderer-fixture",passed:true,checks,errors,artifacts})+"\n");
 }finally{

@@ -2,7 +2,7 @@ import { createReleaseSettings } from './m4-settings.mjs';
 import { releaseLabel } from './m4-labels.mjs';
 import { connectionStatus } from './connection.mjs';
 import { quotaWindows } from './quotas.mjs';
-import { patchChildren } from './live-dom.mjs';
+import { patchChildren, rememberSurfaceView } from './live-dom.mjs';
 import { compactTokens, precisionReading, usdReading } from './readings.mjs';
 
 const TAB_ROUTES = ['context', 'quota', 'tokens', 'speed'];
@@ -255,6 +255,8 @@ export function createPanel(root, api) {
   let querySerial = 0;
   let searching = false;
   let searchError = false;
+  let searchSuspended = false;
+  let receivedRestore = false;
   let requestedPin = null;
   let confirmedPin = null;
   let pinFailureTimer;
@@ -313,6 +315,14 @@ export function createPanel(root, api) {
     return { ...prior, filters: {...prior.filters, ...filters}, usageView, costMode, page,
       scroll: {...(typeof prior.scroll === 'object' ? prior.scroll : {}), ...Object.fromEntries(scroll)}, clickSource: 'compact' };
   }
+
+  const memory = api.rememberView ? rememberSurfaceView(api.invoke, () => {
+    if (!receivedRestore || !Number.isInteger(snapshot.hostGeneration)) return null;
+    const state = captureViewState();
+    state.surface = { pages:Object.fromEntries(pages), settingsReturn, settingsSection:releaseSettings.section,
+      moreOpen,pickerOpen,query:query.slice(0,120) };
+    return {route,state,hostGeneration:snapshot.hostGeneration};
+  }) : null;
 
   function applyHandoff(state) {
     if (!state || typeof state !== 'object') return;
@@ -861,6 +871,9 @@ export function createPanel(root, api) {
       paint(true);
     }
   });
+  root.addEventListener('scroll', () => memory?.changed(), true);
+  root.addEventListener('change', () => memory?.changed(), true);
+  root.addEventListener('click', () => memory?.changed(), true);
   root.addEventListener('submit', event => {
     if (event.target.dataset.form === 'pin') {
       event.preventDefault();
@@ -898,11 +911,12 @@ export function createPanel(root, api) {
   root.addEventListener('focusout', event => {
     if (event.target.localName === 'select') queueMicrotask(() => paint(true));
   });
-  async function dockPanel(dock) {
+  async function dockPanel(dock, resume = false) {
     const target = ['workspace-turns','workspace-quota'].includes(dock) ? 'workspace' : dock;
     const destination = dock === 'workspace-turns' ? 'turns' : dock === 'workspace-quota' ? 'quota' : route;
     try {
-      await api.invoke('gate_m3_action',{action: target, route: destination, state: captureViewState()});
+      memory?.flush();
+      await api.invoke('gate_m3_action',{action: target, route: destination, state: captureViewState(), ...(resume ? {resume:true} : {})});
       companionBlocked = false;
       if (dock === 'copy-link') speak('linkCopied');
       else paint(true);
@@ -928,7 +942,7 @@ export function createPanel(root, api) {
     if (button.dataset.route) { navigate(button.dataset.route); return; }
     const command = button.dataset.action;
     const dock = button.dataset.dock ?? (command === 'summary-off' ? 'toggle-summary' : null);
-    if (dock) { await dockPanel(dock); return; }
+    if (dock) { await dockPanel(dock,button.dataset.focus === 'workspace'); return; }
     if (command === 'toggle-more') { moreOpen = !moreOpen; paint(true); return; }
     if (command === 'picker-open' || command === 'recover-choose') { openPicker(); return; }
     if (command === 'picker-close') { pickerOpen = false; paint(true); root.querySelector('[data-action="toggle-more"]')?.focus(); return; }
@@ -939,7 +953,7 @@ export function createPanel(root, api) {
       catch { speak('failed',true); }
       return;
     }
-    if (command === 'close-panel') { try { await api.action('close-panel'); } catch { speak('failed', true); } return; }
+    if (command === 'close-panel') { try { memory?.flush(); await api.action('close-panel'); } catch { speak('failed', true); } return; }
     if (command === 'settings') { navigate('settings'); root.querySelector('#panel-title')?.focus(); return; }
     if (command === 'settings-back') { navigate(settingsReturn); root.querySelector('[data-action=settings]')?.focus(); return; }
     if (['about','connection','model-budget'].includes(command)) {
@@ -987,13 +1001,41 @@ export function createPanel(root, api) {
     navigate,
     update(value) {
       snapshot = value ?? {};
-      applyHandoff(snapshot.viewState);
+      const restore = !receivedRestore && !snapshot.surfaceHandoff && snapshot.remembered?.route === route ? snapshot.remembered.state : null;
+      if (Object.hasOwn(snapshot,'remembered')) receivedRestore = true;
+      if (restore) {
+        applyHandoff(restore);
+        receivedHandoff = JSON.stringify(snapshot.viewState);
+        const options = restore.surface ?? {};
+        for (const [name, count] of Object.entries(options.pages ?? {})) {
+          if (Object.hasOwn(screens,name) && Number.isSafeInteger(count) && count >= TABLE_PAGE) pages.set(name,count);
+        }
+        if (Object.hasOwn(screens,options.settingsReturn)) settingsReturn = options.settingsReturn;
+        releaseSettings.restoreSection(options.settingsSection);
+        moreOpen = options.moreOpen === true;
+        pickerOpen = options.pickerOpen === true;
+        query = typeof options.query === 'string' ? options.query.slice(0,120) : '';
+        searchSuspended = pickerOpen && Boolean(query.trim());
+      } else applyHandoff(snapshot.viewState);
       finishPin();
       if (route === 'cli' && cliIdentity !== host().bindingGeneration) {
         cliInfo = undefined;
         void fetchCli();
       }
       paint();
+      if (searchSuspended) {
+        searchSuspended = false;
+        if (pickerOpen && query.trim()) void searchChats();
+      }
+      if (restore) {
+        const node = root.querySelector('.m2-panel-scroll');
+        if (node) node.scrollTop = scroll.get(route) ?? 0;
+      }
+    },
+    suspend() {
+      clearTimeout(queryTimer);
+      if (searching) { querySerial++; searching=false; searchSuspended=true; }
+      memory?.flush();
     },
     focus() {
       root.querySelector('#panel-title')?.focus({ preventScroll: true });

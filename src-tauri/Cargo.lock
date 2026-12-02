@@ -275,13 +275,15 @@ dependencies = [
 
 [[package]]
 name = "ccv-host"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "serde",
  "serde_json",
  "tauri",
  "tauri-build",
  "toml_edit 0.25.12+spec-1.1.0",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

@@ -25,15 +25,15 @@ Codex Context Viewer 是面向 Microsoft Store 版 Codex 的 Windows x64 独立�
 
 ### 下载安装
 
-需要 Windows 11 x64。安装时会检查 WebView2 Runtime 并提示下一步。下载 [v0.3.0 Windows x64 ZIP][zip] 和 [SHA256SUMS.txt][sha] 至同一目录，校验后解压并双击 `Install.cmd`。安装结束会显示版本、安装位置和下一步。切回 Codex 后，在顶栏点上下文环，或从圆球打开浮层。ZIP 包和可执行文件均未签名。
+需要 Windows 11 x64。安装时会检查 WebView2 Runtime 并提示下一步。下载 [v0.3.1 Windows x64 ZIP][zip] 和 [SHA256SUMS.txt][sha] 至同一目录，校验后解压并双击 `Install.cmd`。安装结束会显示版本、安装位置和下一步。切回 Codex 后，在顶栏点上下文环，或从圆球打开浮层。ZIP 包和可执行文件均未签名。
 
 ```powershell
 $expected = ((Get-Content -LiteralPath .\SHA256SUMS.txt -TotalCount 1) -split '\s+')[0]
-$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexContextViewer-0.3.0-windows-x64.zip).Hash
+$actual = (Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexContextViewer-0.3.1-windows-x64.zip).Hash
 if ($actual -ine $expected) { throw 'SHA256 校验失败' }
 ```
 
-在安装目录双击 `Status.cmd` 查看后台状态和跟随情况，双击 `Start.cmd` 可从已运行的实例打开控制面板。更新、回滚、自启和卸载各有独立入口。升级、数据保留和回滚见[使用指南](docs/使用指南.md)。版本区别见[发布说明](docs/Release-Notes-0.3.0.md)。
+在安装目录双击 `Status.cmd` 查看后台状态和跟随情况，双击 `Start.cmd` 可从已运行的实例打开控制面板。更新、回滚、自启和卸载各有独立入口。升级、数据保留和回滚见[使用指南](docs/使用指南.md)。版本区别见[发布说明](docs/Release-Notes-0.3.1.md)。
 
 ### 命令行与回环看板
 
@@ -56,7 +56,7 @@ if ($actual -ine $expected) { throw 'SHA256 校验失败' }
 
 Codex Context Viewer is an independent Windows x64 overlay and workbench for the Microsoft Store edition of Codex. Its compact title-bar readings, radial shortcuts, and side companion follow the active Codex window. The workbench has 12 modules, quick daily and debugging layouts, and temporary access to hidden modules. Usage views distinguish the latest request, session totals, and device totals. Archive previews leave the current chat binding intact until you explicitly pin another chat. The screenshots above show the source build on `main` with synthetic data.
 
-**Install** on Windows 11 x64. Download the [v0.3.0 ZIP][zip] and [SHA256 file][sha], verify the ZIP with the PowerShell check above, then extract it and double-click `Install.cmd`. The installer checks WebView2 and shows the installed version and next steps. Double-click `Status.cmd` for the process and follow state, or `Start.cmd` to reopen controls when Viewer is running. The binaries are unsigned. See the [User Guide](docs/使用指南.md) and [Release Notes](docs/Release-Notes-0.3.0.md) for updates, rollback, and data retention.
+**Install** on Windows 11 x64. Download the [v0.3.1 ZIP][zip] and [SHA256 file][sha], verify the ZIP with the PowerShell check above, then extract it and double-click `Install.cmd`. The installer checks WebView2 and shows the installed version and next steps. Double-click `Status.cmd` for the process and follow state, or `Start.cmd` to reopen controls when Viewer is running. The binaries are unsigned. See the [User Guide](docs/使用指南.md) and [Release Notes](docs/Release-Notes-0.3.1.md) for updates, rollback, and data retention.
 
 **CLI and dashboard** use `ViewerCLI.cmd --help` from the install directory. `usage --period week --json` returns UTC-aligned usage, `monitor --once --json` returns a local sample, and `dashboard --port 0 --no-open` prints the temporary loopback URL. The dashboard offers Today, 7 days, 30 days and All, plus paging, three languages, and light and dark themes. Periods use UTC. Timestamps appear in local browser time. Press `Ctrl+C` to close the server.
 
@@ -93,5 +93,5 @@ $sealed = .\scripts\stage-build.ps1
 
 许可证 / License · [MIT](LICENSE)
 
-[zip]: https://github.com/zhulongqihan/CodexContextViewer/releases/download/v0.3.0/CodexContextViewer-0.3.0-windows-x64.zip
-[sha]: https://github.com/zhulongqihan/CodexContextViewer/releases/download/v0.3.0/SHA256SUMS.txt
+[zip]: https://github.com/zhulongqihan/CodexContextViewer/releases/download/v0.3.1/CodexContextViewer-0.3.1-windows-x64.zip
+[sha]: https://github.com/zhulongqihan/CodexContextViewer/releases/download/v0.3.1/SHA256SUMS.txt

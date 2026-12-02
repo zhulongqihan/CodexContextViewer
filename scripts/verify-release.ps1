@@ -117,7 +117,12 @@ try {
         $testReport = Get-ViewerChild $attempt 'fixture\installed-tests.json'
         $fixtureSpec = Get-ViewerChild $attempt 'fixture\spec.json'
         $authenticPriorRoot = $null
-        if ($env:CCV_RELEASE_PRIOR_ARCHIVE -or $env:CCV_RELEASE_PRIOR_SHA256) {
+        $authenticPriorVersion = $null
+        if ($env:CCV_RELEASE_PRIOR_ARCHIVE -or $env:CCV_RELEASE_PRIOR_SHA256 -or $env:CCV_RELEASE_PRIOR_VERSION) {
+            $authenticPriorVersion = if ($env:CCV_RELEASE_PRIOR_VERSION) { $env:CCV_RELEASE_PRIOR_VERSION } else { '0.2.0' }
+            if ($authenticPriorVersion -cnotmatch '^\d+\.\d+\.\d+$') {
+                throw 'CCV_RELEASE_PRIOR_VERSION must be a stable three-part version.'
+            }
             if (!$env:CCV_RELEASE_PRIOR_ARCHIVE -or $env:CCV_RELEASE_PRIOR_SHA256 -cnotmatch '^[A-Fa-f0-9]{64}$') {
                 throw 'Set both CCV_RELEASE_PRIOR_ARCHIVE and the published CCV_RELEASE_PRIOR_SHA256.'
             }
@@ -135,6 +140,7 @@ try {
                 Expand-Archive -LiteralPath $previousZip -DestinationPath $authenticPriorRoot
             } finally { $archivePin.Dispose() }
             $published = Get-ViewerPackage $authenticPriorRoot
+            if ($published.metadata.version -cne $authenticPriorVersion) { throw 'The authenticated package version differs from the expected prior release.' }
             if ([version]$published.metadata.version -ge $version) { throw 'The published package must precede the candidate.' }
             $record.previousPackage = @{version=$published.metadata.version;sha256=$digest;id=$published.id}
         }
@@ -142,7 +148,7 @@ try {
             installRoot = $installRoot; payload = $payload; result = $testReport; priorRoot = $prior.root;
             archive = $record.package.archive; sha256 = $record.package.sha256; headId = $record.package.id;
             previewArchive = $preview.archive; previewHash = $preview.hash; failureArchive = $failure.archive; failureHash = $failure.hash; failureId = $failure.id;
-            executableSha256 = $record.build.executableSha256; authenticPriorRoot = $authenticPriorRoot
+            executableSha256 = $record.build.executableSha256; authenticPriorRoot = $authenticPriorRoot; authenticPriorVersion = $authenticPriorVersion
         }
         $windowsPowerShell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $log = Get-ViewerChild $attempt 'fixture\installed-tests.log'

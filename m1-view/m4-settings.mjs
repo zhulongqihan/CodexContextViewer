@@ -496,6 +496,13 @@ export function createReleaseSettings(options) {
 
   return {
     node,
+    get section() { return section; },
+    restoreSection(destination) {
+      if (groups.includes(destination) && section !== destination) {
+        section = destination;
+        paint(true);
+      }
+    },
     update(next) {
       api={...api,...next};
       const generation = userData().identity?.bindingGeneration ?? userData().scope?.bindingGeneration;

@@ -26,6 +26,8 @@ mod analytics_query;
 const PROBE_TIMEOUT: Duration = Duration::from_millis(420);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_VIEW_AGE: Duration = Duration::from_millis(700);
+const ANALYTICS_CACHE_IDLE: Duration = Duration::from_secs(5);
+const WORKBENCH_CACHE_IDLE: Duration = Duration::from_secs(3);
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 const SESSION_PAGE: usize = 30;
 
@@ -63,6 +65,18 @@ struct ServiceState {
     candidate_count: usize,
     indexing: bool,
     history_indexing: bool,
+}
+
+impl ServiceState {
+    fn expire_view_caches(&mut self) {
+        if self.analytics_seen.is_some_and(|seen| seen.elapsed() >= ANALYTICS_CACHE_IDLE) {
+            self.analytics = Arc::new(Value::Null);
+            self.analytics_seen = None;
+        }
+        self.workbench_seen.retain(|_, seen| seen.elapsed() < WORKBENCH_CACHE_IDLE);
+        let requested = &self.workbench_seen;
+        self.workbench.retain(|id, _| requested.contains_key(id));
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -254,11 +268,11 @@ impl Services {
     pub fn analytics_page(&self, route: &str, query: &Value) -> Result<Value, String> {
         let (data, version) = {
             let mut state = self.shared.lock().expect("service state");
-            state.analytics_seen = Some(Instant::now());
             if !state.enabled {
                 return Ok(json!({"unavailable":if self.resume_source.is_some() { "paused" } else { "unavailable" }}));
             }
             if state.source_failed { return Ok(json!({"unavailable":"unavailable"})); }
+            state.analytics_seen = Some(Instant::now());
             (state.analytics.clone(), state.analytics_version)
         };
         self.signal();
@@ -942,6 +956,7 @@ fn loop_worker(
             if state.stopping {
                 break;
             }
+            state.expire_view_caches();
             let refresh = std::mem::take(&mut state.refresh_requested);
             let requests = state
                 .slots
@@ -1010,15 +1025,16 @@ fn loop_worker(
             catalog_revision = Some(revision);
         }
         let (want_analytics, missing_workbench) = {
-            let mut state = state.lock().expect("service state");
-            state.workbench_seen.retain(|_, last| last.elapsed() < Duration::from_secs(3));
-            let seen = state.workbench_seen.keys().cloned().collect::<Vec<_>>();
-            state.workbench.retain(|id, _| seen.contains(id));
-            let needs = seen.into_iter().filter_map(|id| {
-                let revision = collector.session(&id)?.generation;
-                (state.workbench.get(&id).is_none_or(|(cached, _)| *cached != revision)).then_some((id,revision))
-            }).collect::<Vec<_>>();
-            let want = state.analytics_seen.is_some_and(|seen| seen.elapsed() < Duration::from_secs(5));
+            let state = state.lock().expect("service state");
+            let needs = state.workbench_seen.iter()
+                .filter(|(_, seen)| seen.elapsed() < WORKBENCH_CACHE_IDLE)
+                .filter_map(|(id, _)| {
+                    let revision = collector.session(id)?.generation;
+                    state.workbench.get(id).is_none_or(|(cached, _)| *cached != revision)
+                        .then(|| (id.clone(), revision))
+                })
+                .collect::<Vec<_>>();
+            let want = state.analytics_seen.is_some_and(|seen| seen.elapsed() < ANALYTICS_CACHE_IDLE);
             if state.analytics.is_null() { analytics_revision = None; }
             (want, needs)
         };
@@ -1027,7 +1043,9 @@ fn loop_worker(
         {
             let snapshot = collector.workbench_analytics();
             let mut current = state.lock().expect("service state");
-            if current.statistics_epoch == statistics_epoch {
+            if current.statistics_epoch == statistics_epoch
+                && current.analytics_seen.is_some_and(|seen| seen.elapsed() < ANALYTICS_CACHE_IDLE)
+            {
                 current.analytics = Arc::new(snapshot);
                 current.analytics_version = current.analytics_version.wrapping_add(1);
                 analytics_revision = Some(revision);
@@ -1037,7 +1055,11 @@ fn loop_worker(
         for (id, revision) in missing_workbench {
             if let Some(view) = collector.workbench_snapshot(&id) {
                 let mut current = state.lock().expect("service state");
-                if current.statistics_epoch == statistics_epoch { current.workbench.insert(id,(revision,view)); }
+                if current.statistics_epoch == statistics_epoch
+                    && current.workbench_seen.get(&id).is_some_and(|seen| seen.elapsed() < WORKBENCH_CACHE_IDLE)
+                {
+                    current.workbench.insert(id, (revision, view));
+                }
             }
         }
         if automatic_index && worker.is_none() && Instant::now() >= retry_worker_at {
@@ -1205,6 +1227,43 @@ mod tests {
         let state = service.shared.lock().unwrap();
         assert_eq!(state.slots["A"].request.pin.as_deref(),Some("fixture"));
         assert_eq!(state.history[0].id,"fixture");
+    }
+
+    #[test]
+    fn idle_worker_releases_view_snapshots_without_another_request() {
+        let service = Services::new(None, None, crate::runtime_root());
+        let analytics = Arc::new(json!({"speed":[1, 2, 3]}));
+        let now = Instant::now();
+        let expired = now - Duration::from_secs(10);
+        {
+            let mut state = service.shared.lock().unwrap();
+            state.analytics = analytics.clone();
+            state.analytics_seen = Some(expired);
+            state.workbench.insert("closed".into(), (4, json!({"samples":12})));
+            state.workbench.insert("open".into(), (4, json!({"samples":7})));
+            state.workbench_seen.insert("closed".into(), expired);
+            state.workbench_seen.insert("open".into(), now);
+            state.ledger = json!({"tokens":15});
+        }
+        *service.worker.lock().unwrap() = Some(Services::start_worker(
+            service.shared.clone(), PathBuf::new(), None, PathBuf::new(), Some(Vec::new()),
+        ));
+        service.signal();
+        let deadline = now + Duration::from_secs(2);
+        while !service.shared.lock().unwrap().analytics.is_null() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (released, closed, open_samples, ledger_tokens) = {
+            let state = service.shared.lock().unwrap();
+            (state.analytics.is_null(), state.workbench.contains_key("closed"),
+             state.workbench.get("open").and_then(|(_, view)| view["samples"].as_u64()),
+             state.ledger["tokens"].as_u64())
+        };
+        assert!(released, "idle analytics snapshot was retained");
+        assert_eq!(Arc::strong_count(&analytics), 1);
+        assert!(!closed);
+        assert_eq!(open_samples, Some(7));
+        assert_eq!(ledger_tokens, Some(15));
     }
 
     #[test]

@@ -1,4 +1,5 @@
 import { icon } from './surfaces.mjs';
+import { pollVisibleSurface, surfaceVisible } from './live-dom.mjs';
 
 const messages = {
   waiting: ['等待 Codex','等待 Codex','Waiting for Codex'],
@@ -52,11 +53,11 @@ function paint() {
 }
 
 async function refresh() {
-  if (!invoke || pending || refreshing || document.hidden) return;
+  if (!invoke || pending || refreshing || !surfaceVisible()) return;
   refreshing = true;
   try {
     const next = await invoke('gate_control_snapshot');
-    if (!pending) { snapshot = next ?? {}; paint(); }
+    if (!pending && surfaceVisible()) { snapshot = next ?? {}; paint(); }
   }
   catch { /* Preserve the last visible state until the native window opens. */ }
   finally { refreshing = false; }
@@ -77,10 +78,8 @@ root.addEventListener('click',async event => {
   finally { pending = false; paint(); void refresh(); }
 });
 document.addEventListener('keydown',event=>{ if (event.key === 'Escape' && invoke) void invoke('gate_control_action',{action:'close'}).catch(()=>{}); });
-document.addEventListener('visibilitychange',refresh);
 window.addEventListener('focus',refresh);
 window.addEventListener('ccv-control-opened',refresh);
 scheme.addEventListener('change',paint);
 paint();
-void refresh();
-window.setInterval(refresh,500);
+if (invoke) pollVisibleSurface(refresh,500);

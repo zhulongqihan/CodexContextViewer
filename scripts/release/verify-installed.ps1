@@ -257,7 +257,8 @@ try {
         Run-ViewerStep 'published-prior-upgrade-and-rollback' {
             $authenticRoot = Join-Path (Split-Path -LiteralPath $root) 'published prior installation'
             $priorPackage = Get-ViewerPackage $specification.authenticPriorRoot
-            Require-ViewerTest ($priorPackage.metadata.version -ceq '0.2.0') 'Historical fixture is not the expected published version.'
+            $expectedPrior = $specification.authenticPriorVersion
+            Require-ViewerTest ($expectedPrior -cmatch '^\d+\.\d+\.\d+$' -and $priorPackage.metadata.version -ceq $expectedPrior) 'Historical fixture is not the expected published version.'
             $authenticStatus = Join-Path $authenticRoot 'Status.ps1'
             $authenticStop = Join-Path $authenticRoot 'Stop.ps1'
             $oldInstall = Join-Path $specification.authenticPriorRoot 'Install.ps1'
@@ -265,17 +266,17 @@ try {
             $statusWrapper = Join-Path $authenticRoot 'Status.cmd'
             try {
                 $before = & $oldInstall -InstallRoot $authenticRoot -RuntimeMode Standalone -Yes
-                Require-ViewerTest ($before.running -and $before.ready -and $before.active -ceq $priorPackage.id) 'Published 0.2.0 did not start.'
+                Require-ViewerTest ($before.running -and $before.ready -and $before.active -ceq $priorPackage.id) 'The published prior version did not start.'
                 [IO.File]::WriteAllText($sentinel, 'published-preferences-fixture')
                 $originalWrapper = (Get-FileHash -LiteralPath $statusWrapper).Hash
                 $upgrade = & (Join-Path $authenticRoot 'Update.ps1') -Archive $specification.archive -Sha256 $specification.sha256 -Yes
                 $current = & $authenticStatus
                 $human = Invoke-ViewerFixtureCmd $statusWrapper '-Human'
-                Require-ViewerTest ($current.running -and $current.ready -and $current.active -ceq $specification.headId -and $current.previous -ceq $priorPackage.id -and $current.follow -ceq 'not-applicable' -and $human -match 'Codex Context Viewer' -and $human.Contains($current.version) -and $human.Contains([string]$current.pid)) 'Published 0.2.0 launcher did not dispatch to the updated structured and human controls.'
-                Require-ViewerTest ((Get-FileHash -LiteralPath $current.executable).Hash -ceq $specification.executableSha256 -and (Get-FileHash -LiteralPath $statusWrapper).Hash -ceq $originalWrapper -and [IO.File]::ReadAllText($sentinel) -ceq 'published-preferences-fixture') 'An upgrade from published 0.2.0 changed preserved data or launcher compatibility.'
+                Require-ViewerTest ($current.running -and $current.ready -and $current.active -ceq $specification.headId -and $current.previous -ceq $priorPackage.id -and $current.follow -ceq 'not-applicable' -and $human -match 'Codex Context Viewer' -and $human.Contains($current.version) -and $human.Contains([string]$current.pid)) 'The published prior version launcher did not dispatch to the updated structured and human controls.'
+                Require-ViewerTest ((Get-FileHash -LiteralPath $current.executable).Hash -ceq $specification.executableSha256 -and (Get-FileHash -LiteralPath $statusWrapper).Hash -ceq $originalWrapper -and [IO.File]::ReadAllText($sentinel) -ceq 'published-preferences-fixture') 'An upgrade from the published prior version changed preserved data or launcher compatibility.'
                 Assert-ViewerReleased $upgrade.replacedResult | Out-Null
                 $rolled = & (Join-Path $authenticRoot 'Rollback.ps1') -Yes
-                Require-ViewerTest ($rolled.running -and $rolled.ready -and $rolled.active -ceq $priorPackage.id -and $rolled.previous -ceq $specification.headId) 'The new rollback control did not start published 0.2.0.'
+                Require-ViewerTest ($rolled.running -and $rolled.ready -and $rolled.active -ceq $priorPackage.id -and $rolled.previous -ceq $specification.headId) 'The new rollback control did not start the published prior version.'
                 Assert-ViewerReleased $rolled.replacedResult | Out-Null
                 $removed = & (Join-Path $authenticRoot 'Uninstall.ps1') -Yes
                 $repeat = & $uninstallScript -InstallRoot $authenticRoot -Yes

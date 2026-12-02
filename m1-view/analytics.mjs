@@ -1,5 +1,5 @@
 import {quotaWindow} from './quotas.mjs';
-import {patchChildren} from './live-dom.mjs';
+import { patchChildren, pollVisibleSurface, surfaceVisible } from './live-dom.mjs';
 
 const MS_DAY = 86_400_000;
 const FALLBACK_PALETTE = ['#e8edf1','#c7d8e8','#8db5d0','#4d8bb3','#236088'];
@@ -161,7 +161,7 @@ function lineChart(rows, range, t, number, unit) {
 
 export function mountAnalytics(root, options = {}) {
   const {route='analytics',locale='zh-CN',onState=()=>{},onPreviewThread=()=>{},onPinThread=()=>{},
-    onRequest,onSettings=async()=>{},onExport=async()=>{},onRefresh=()=>{}} = options;
+    onRequest,onSettings=async()=>{},onExport=async()=>{},onRefresh=()=>{},onPaint,onDataReady} = options;
   let data = options.data ?? {};
   const l = locale==='en'?2:locale==='zh-TW'?1:0;
   const t = key => labels[key]?.[l] ?? key;
@@ -386,6 +386,7 @@ export function mountAnalytics(root, options = {}) {
     template.innerHTML = `${({analytics:distribution,speed,quota:accounts,insights}[route]??distribution)()}
       <p class="m3a-note" data-key="data-status"${notice?'':' hidden'}>${esc(notice)}</p><p class="m3a-status" data-key="action-status" role="status">${esc(feedback)}</p>`;
     patchChildren(root,template.content);
+    onPaint?.();
   }
   const emit = () => onState({...state,models:competitors});
   const notify = text => {feedback=text; const node=root.querySelector('.m3a-status'); if(node)node.textContent=text;};
@@ -416,7 +417,7 @@ export function mountAnalytics(root, options = {}) {
   }
 
   async function refresh(force = false) {
-    if (disposed || !onRequest || root.ownerDocument.hidden) return;
+    if (disposed || !onRequest || !surfaceVisible(root.ownerDocument)) return;
     const args = query();
     const key = JSON.stringify(args);
     if (!force && key===requestKey && requestInFlight) return;
@@ -426,14 +427,18 @@ export function mountAnalytics(root, options = {}) {
     requestInFlight = true;
     try {
       const response = await onRequest({...args,knownRevision:revision});
-      if (disposed || epoch!==requestEpoch || !response) return;
-      if (response.loading || response.unchanged) { if (route==='quota') paint(); return; }
-      revision = response.revision;
-      waiting = false;
-      data = response;
-      paint();
+      if (disposed || epoch!==requestEpoch || !response || !surfaceVisible(root.ownerDocument)) return;
+      if (response.loading || response.unchanged) {
+        if (route==='quota') paint();
+      } else {
+        revision = response.revision;
+        waiting = false;
+        data = response;
+        paint();
+      }
+      if (!response.loading && !response.unavailable && Number.isSafeInteger(response.revision)) onDataReady?.();
     } catch {
-      if (epoch===requestEpoch && waiting) {
+      if (epoch===requestEpoch && waiting && surfaceVisible(root.ownerDocument)) {
         waiting=false;
         data={unavailable:'unavailable'};
         paint();
@@ -549,8 +554,10 @@ export function mountAnalytics(root, options = {}) {
     change();
   };
   paint();
-  const pulser = onRequest ? setInterval(()=>void refresh(),1800) : null;
-  void refresh();
+  const stopPolling = onRequest ? pollVisibleSurface(refresh,1800,{
+    document:root.ownerDocument,
+    onHide() { clearTimeout(searchTimeout); requestEpoch++; requestInFlight=false; },
+  }) : null;
   return {
     update(next={}) {
       if (disposed) return;
@@ -564,7 +571,7 @@ export function mountAnalytics(root, options = {}) {
     refresh:()=>refresh(true),
     dispose() {
       disposed=true;
-      clearInterval(pulser);
+      stopPolling?.();
       clearTimeout(searchTimeout);
       root.oninput=root.onchange=root.onsubmit=root.onclick=null;
     },

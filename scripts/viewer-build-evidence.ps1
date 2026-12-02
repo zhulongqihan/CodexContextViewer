@@ -15,7 +15,7 @@ function Get-ViewerSourceSha([string]$Source) {
             }
         }
     }
-    $topLevel = @('.gitattributes','.gitignore','LICENSE','README.md','README.en.md','docs/使用指南.md','docs/Release-Notes-0.2.0.md','docs/Release-Notes-0.3.0.md','docs/M3-实现与验收.md',
+    $topLevel = @('.gitattributes','.gitignore','LICENSE','README.md','README.en.md','docs/使用指南.md','docs/Release-Notes-0.2.0.md','docs/Release-Notes-0.3.0.md','docs/Release-Notes-0.3.1.md','docs/M3-实现与验收.md',
         'src-tauri/Cargo.toml','src-tauri/Cargo.lock','src-tauri/tauri.conf.json','src-tauri/build.rs','src-tauri/build.ps1','src-tauri/test-real-placement.ps1')
     foreach($relative in $topLevel){
         $file=Join-Path $Source $relative

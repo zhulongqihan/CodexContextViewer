@@ -52,3 +52,60 @@ export function patchChildren(parent, staged) {
   }
   for (const node of previous) if (!kept.has(node)) node.remove();
 }
+
+export function surfaceVisible(document = window.document) {
+  return !document.hidden && document.defaultView?.CCV_SURFACE_VISIBLE !== false;
+}
+
+export function pollVisibleSurface(work, milliseconds, { document = window.document, onHide } = {}) {
+  const view = document.defaultView;
+  let timer;
+  const clear = () => {
+    clearInterval(timer);
+    timer = undefined;
+  };
+  const visibilityChanged = () => {
+    if (!surfaceVisible(document)) {
+      if (timer !== undefined) {
+        clear();
+        onHide?.();
+      }
+      return;
+    }
+    if (timer !== undefined) return;
+    timer = setInterval(() => { if (surfaceVisible(document)) void work(); }, milliseconds);
+    void work();
+  };
+  document.addEventListener("visibilitychange", visibilityChanged);
+  view.addEventListener("ccv-surface-visibility", visibilityChanged);
+  visibilityChanged();
+  return () => {
+    clear();
+    document.removeEventListener("visibilitychange", visibilityChanged);
+    view.removeEventListener("ccv-surface-visibility", visibilityChanged);
+  };
+}
+
+export function rememberSurfaceView(invoke, capture) {
+  let last;
+  let timer;
+  const flush = () => {
+    clearTimeout(timer);
+    const record = capture();
+    if (!record) return;
+    const key = JSON.stringify(record);
+    if (last === key) return;
+    last = key;
+    void invoke("gate_surface_state", record).catch(() => {
+      if (last === key) last = undefined;
+    });
+  };
+  return {
+    flush,
+    changed() {
+      clearTimeout(timer);
+      timer = setTimeout(flush, 125);
+    },
+    load: () => invoke("gate_surface_state").catch(() => null),
+  };
+}

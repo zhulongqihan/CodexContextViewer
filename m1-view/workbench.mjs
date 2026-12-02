@@ -1,6 +1,6 @@
 import { icon } from "./surfaces.mjs";
 import { connectionStatus } from "./connection.mjs";
-import { patchChildren } from "./live-dom.mjs";
+import { patchChildren, pollVisibleSurface, rememberSurfaceView, surfaceVisible } from "./live-dom.mjs";
 import { tr } from "./workbench-labels.mjs";
 import { builtins, builtinLayout, moveItem, normalizeLayout, selectLayout, withPreset } from "./workbench-layout.mjs";
 import { escape, eventDrawer, formatters, historyDrawer, renderCard } from "./workbench-cards.mjs";
@@ -42,6 +42,7 @@ let jumpOrigin;
 let layoutOrigin;
 let drawerTrail = [];
 let archivePreview = null;
+let archiveToRestore = null;
 let archiveSequence = 0;
 let banner = "";
 let companionBlocked = false;
@@ -52,11 +53,14 @@ let loading = Boolean(native);
 let initialized = false;
 let signature = "";
 let localChangeUntil = 0;
-let saveTimeout;
 let notifyTimeout;
 let snapshotEpoch = 0;
 let analyticsController;
 let analyticsMount;
+let restoreRequest;
+let opened = false;
+let restoreScroll = null;
+let disclosureState = {};
 let settingsMode = settings.surface === "companion" ? "companion" : "workspace";
 const mode = () => snapshot.mode === "companion" || settingsMode === "companion" ? "companion" : "workspace";
 const routeId = value => routeIds.includes(value) ? value : (routeMap[value] ?? "context");
@@ -77,6 +81,22 @@ const releaseSettings = createReleaseSettings({
   },
   onNavigate:destination => navigate(destination === 'accounts' ? 'quota' : destination),
   onDock:async action => invokeAction(action,{route:nativeRoute,state:transferable()}).catch(() => inform('unavailable')),
+});
+const viewMemory = native && rememberSurfaceView(native, () => {
+  if (!initialized || !Number.isInteger(snapshot.hostGeneration)) return null;
+  return {
+    route:nativeRoute,
+    hostGeneration:snapshot.hostGeneration,
+    state:{...transferable(),surface:{
+      details:Object.fromEntries(Object.entries(disclosureState).slice(-32)),
+      drawerScroll:app.querySelector(".wb-drawer-inner")?.scrollTop ?? 0,
+      temporaryModule,
+      jumpTarget:jumpOrigin?.target,
+      settingsSection:releaseSettings.section,
+      layoutOpen:Boolean(draft),
+      archiveId:archivePreview?.id ?? archiveToRestore,
+    }},
+  };
 });
 
 function setTheme() {
@@ -258,6 +278,13 @@ function draw(force=false) {
       onSettings:value => invokeAction("analytics-settings",{state:value}).then(result => { void poll(); return result; }),
       onExport:csv => invokeAction("export-speed",{state:{csv}}),
       onRefresh:() => invokeAction("refresh").then(poll),
+      onPaint:restoreDomState,
+      onDataReady:() => {
+        if (section !== "insights" || route !== section || mounted !== analyticsMount
+            || !archiveToRestore || !document.hasFocus()) return;
+        const origin = mounted.querySelector('[data-preview-thread="' + archiveToRestore + '"]');
+        void previewThread(archiveToRestore,origin);
+      },
     });
   } else if (mounted) {
     analyticsController?.update?.({data:snapshot.analytics,settings:snapshot.analyticsSettings});
@@ -267,6 +294,23 @@ function draw(force=false) {
     if (releaseSettings.node.parentNode !== settingsMount) settingsMount.append(releaseSettings.node);
     releaseSettings.update(settingsOptions);
   }
+  restoreDomState();
+}
+
+function restoreDomState() {
+  for (const detail of app.querySelectorAll("details[data-key]")) {
+    if (Object.hasOwn(disclosureState,detail.dataset.key)) detail.open = disclosureState[detail.dataset.key];
+  }
+  if (!restoreScroll) return;
+  const restore = (selector,key) => {
+    const node = app.querySelector(selector);
+    if (!node || !Number.isFinite(restoreScroll[key])) return;
+    node.scrollTop = restoreScroll[key];
+    if (node.scrollTop === restoreScroll[key]) delete restoreScroll[key];
+  };
+  restore(".wb-scroll","main");
+  restore(".wb-drawer-inner","drawer");
+  if (!Object.keys(restoreScroll).length) restoreScroll = null;
 }
 
 function activeScroll() {
@@ -279,9 +323,7 @@ function invokeAction(action, options={}) {
 }
 function saveSoon() {
   localChangeUntil = Date.now()+1200;
-  if(!native) return;
-  clearTimeout(saveTimeout);
-  saveTimeout = setTimeout(() => { void invokeAction("save-state",{state:transferable()}).catch(() => {}); },150);
+  viewMemory?.changed();
 }
 function inform(key) {
   banner = t(key);
@@ -307,9 +349,11 @@ async function saveLayout(next) {
 function routeChanged(next,raw=next) {
   nativeRoute = raw ?? next;
   if (next !== route) {
+    restoreScroll = null;
     view.scroll = activeScroll();
     route = next;
     archivePreview = null;
+    archiveToRestore = null;
     archiveSequence++;
     drawerTrail = [];
     delete view.filters.drawer;
@@ -322,10 +366,12 @@ function routeChanged(next,raw=next) {
 }
 async function navigate(next) {
   const raw = next;
+  if (routeId(next) !== "insights") archiveToRestore = null;
   localChangeUntil = Date.now()+1200;
   try {
     await invokeAction("navigate",{route:raw,state:transferable()});
     routeChanged(routeId(next),raw);
+    saveSoon();
     return true;
   } catch {
     inform("unavailable");
@@ -363,12 +409,14 @@ function showDrawer(name,origin,eventKey) {
 }
 async function previewThread(threadId,origin) {
   if (!knownThread.test(String(threadId))) return;
+  archiveToRestore = null;
   const reference = focusReference(origin ?? document.activeElement);
   const request = ++archiveSequence;
   archivePreview = {id:threadId};
   drawerTrail.push({origin:reference,prior:view.filters.drawer,eventKey:view.filters.eventKey});
   draw(true);
   app.querySelector("#wb-drawer-title")?.focus();
+  saveSoon();
   try {
     const data = await native("gate_m3_archive_preview",{threadId});
     if (request === archiveSequence) archivePreview = data ? {id:threadId,data} : {id:threadId,failed:true};
@@ -510,6 +558,7 @@ app.addEventListener("click", async event => {
       try {
         if (action === "copy-link" && !realScope()) return;
         if (action === "collapse") view.scroll = activeScroll();
+        viewMemory?.flush();
         await invokeAction(action,{route:nativeRoute,state:transferable()});
         if (companionBlocked) { companionBlocked=false; draw(); }
         if (action === "copy-link") inform("copied");
@@ -544,6 +593,16 @@ function updateField(element) {
 }
 app.addEventListener("input",event => { if(event.target.matches("input[type=search][data-filter]")) updateField(event.target); });
 app.addEventListener("change",event => { if(!event.target.matches("input[type=search]")) updateField(event.target); });
+app.addEventListener("scroll", () => viewMemory?.changed(), true);
+app.addEventListener("wheel", () => { restoreScroll=null; }, { passive:true });
+app.addEventListener("toggle", event => {
+  const detail = event.target;
+  if (detail.localName !== "details" || !detail.dataset.key) return;
+  const key = detail.dataset.key;
+  delete disclosureState[key];
+  disclosureState[key] = detail.open;
+  viewMemory?.changed();
+}, true);
 app.addEventListener("submit",event => {
   if(event.target.dataset.form !== "preset" || !prompt || !draft) return;
   event.preventDefault();
@@ -593,7 +652,7 @@ function adoptedState(state) {
   return {...portable,filters:object(state?.filters),analytics:object(state?.analytics),selectedTurn:state?.selectedTurn ?? null,scroll:object(state?.scroll)};
 }
 async function poll() {
-  if(!native) return;
+  if(!native || !surfaceVisible()) return;
   if(pending){requestAgain=true;return;}
   pending=true;
   const currentEpoch = snapshotEpoch;
@@ -601,7 +660,9 @@ async function poll() {
     const current = identity();
     const knownDetails = route === "context" && snapshot.diagnostics && current.threadId && current.rolloutRevision != null
       ? {threadId:current.threadId,revision:current.rolloutRevision,generation:current.bindingGeneration} : null;
-    const latest = await native("gate_m3_snapshot",{knownDetails});
+    const remembered = !initialized && viewMemory ? (restoreRequest ??= viewMemory.load()) : null;
+    const [latest, stored] = await Promise.all([native("gate_m3_snapshot",{knownDetails}),remembered]);
+    if(!surfaceVisible()) return;
     if(currentEpoch !== snapshotEpoch){requestAgain=true;return;}
     if(!latest || typeof latest !== "object") return;
     const oldGeneration = scope().bindingGeneration;
@@ -609,13 +670,32 @@ async function poll() {
     const moved = oldGeneration != null && newGeneration != null && oldGeneration !== newGeneration;
     if (latest.diagnosticsUnchanged && knownDetails && !moved) latest.diagnostics = snapshot.diagnostics;
     snapshot=latest; loading=false;
-    if(!initialized) {
-      view = adoptedState(latest.viewState);
+    const handoff = latest.surfaceHandoff === true;
+    const adopt = !initialized || (opened && handoff);
+    opened = false;
+    if(adopt) {
+      const state = !handoff && stored?.route === latest.route ? stored.state : latest.viewState;
+      view = adoptedState(state);
       layout = normalizeLayout(latest.workbenchLayout);
       route = routeId(latest.route);
+      if (initialized) {
+        analyticsController?.dispose?.();
+        analyticsController = analyticsMount = undefined;
+        signature = "";
+        archivePreview = temporaryModule = jumpOrigin = draft = prompt = null;
+        archiveSequence++;
+        drawerTrail = [];
+      }
+      const options = state?.surface ?? {};
+      disclosureState = {...options.details};
+      restoreScroll = {main:view.scroll[route] ?? 0,drawer:options.drawerScroll ?? 0};
+      if (layout.order.some(item => item.id === options.temporaryModule)) temporaryModule = options.temporaryModule;
+      if (layout.order.some(item => item.id === options.jumpTarget)) jumpOrigin = {target:options.jumpTarget};
+      if (options.layoutOpen) draft = normalizeLayout(layout);
+      releaseSettings.restoreSection(options.settingsSection);
+      archiveToRestore = route === "insights" && knownThread.test(String(options.archiveId)) ? options.archiveId : null;
       initialized = true;
       routeChanged(route,latest.route);
-      app.querySelector(".wb-scroll").scrollTop = view.scroll[route] ?? 0;
     } else if(Date.now() > localChangeUntil) {
       if(latest.workbenchLayout && !draft) layout=normalizeLayout(latest.workbenchLayout);
       if(latest.route && latest.route !== nativeRoute) {
@@ -628,7 +708,7 @@ async function poll() {
       if(view.filters.drawer === "event") delete view.filters.drawer;
     }
     draw();
-  } catch { loading=false;draw(); }
+  } catch { if (surfaceVisible()) { loading=false;draw(); } }
   finally {
     pending=false;
     if(requestAgain){requestAgain=false;queueMicrotask(poll);}
@@ -638,11 +718,10 @@ window.addEventListener("ccv-binding-invalidated", event => {
   if(typeof event.detail !== "number" || event.detail < (scope().bindingGeneration ?? 0)) return;
   snapshotEpoch++;
   snapshot = {...snapshot,scope:{...scope(),bound:false,status:"stale",bindingGeneration:event.detail},identity:{status:"unknown"},diagnostics:null};
-  draw(false);void poll();
+  if (surfaceVisible()) { draw(false);void poll(); }
 });
-window.addEventListener("ccv-m3-opened",()=>{ initialized=false;void poll(); });
+window.addEventListener("ccv-m3-opened",()=>{ opened=true; snapshotEpoch++; void poll(); });
 media.addEventListener("change",setTheme);
 draw();
-void poll();
-if(native) setInterval(()=> { if(!document.hidden) void poll(); },350);
+if(native) pollVisibleSurface(poll,350,{onHide:()=>viewMemory?.flush()});
 
