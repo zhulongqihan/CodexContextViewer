@@ -1,5 +1,5 @@
 use crate::collectors::unix_millis;
-use crate::daily::{caption_band, preferences_path, title_bar, Preferences};
+use crate::daily::{caption_area, caption_gaps, preferences_path, preferred_rail, title_bar, CaptionSurvey, Preferences};
 use crate::fixture;
 use crate::host::{self, dip, hwnd, Frame, HostTarget, HostView, Scope, Tracking, Update, WatchUpdate, Watcher};
 use crate::services::Services;
@@ -134,7 +134,11 @@ struct NativeDrag {
 }
 
 struct CaptionProbe {
-    key: (i32, u32, i32, i32, i32),
+    key: (i32, u32, i32, i32, i32, [i32; 2]),
+    survey: CaptionSurvey,
+    attempted: Instant,
+    resume: bool,
+    gaps: Vec<(i32,i32)>,
     started: Instant,
     verified: Instant,
     band: Option<Frame>,
@@ -720,26 +724,44 @@ fn rail_placement(slot: &mut Slot, usable: Frame, dpi: u32, daily: bool, prefere
     let hidden = ("hidden", Frame::default());
     if preferences.bar_mode == "hidden" { return hidden; }
     let (Some(raw), Some(host)) = (slot.raw_caption_frame, slot.host.as_ref()) else { return hidden; };
-    let key = (raw.width(), dpi, usable.left - raw.left, raw.right - usable.right, usable.top - raw.top);
+    let key = (raw.width(), dpi, usable.left - raw.left, raw.right - usable.right, usable.top - raw.top, preferences.bar_offset);
     let to_screen = |frame: Frame| translated(frame, raw.left, raw.top);
-    if slot.caption_probe.as_ref().is_none_or(|probe| probe.key != key || probe.started.elapsed() > Duration::from_secs(6)) {
-        let previous = slot.caption_probe.as_ref().filter(|probe| probe.key == key && probe.verified.elapsed() < Duration::from_secs(32));
-        let known = previous.and_then(|probe| probe.band).map(to_screen);
-        let (band, observed) = caption_band(host.hwnd, raw, usable, dpi, known);
-        let band = band.map(|frame| Frame {
-            left: frame.left - raw.left, top: frame.top - raw.top,
-            right: frame.right - raw.left, bottom: frame.bottom - raw.top,
-        });
-        let measured_at = Instant::now();
-        let verified = previous.filter(|_| !observed).map_or(measured_at, |probe| probe.verified);
-        slot.caption_probe = Some(CaptionProbe { key, started: measured_at, verified, band });
-    }
-    let Some(relative) = slot.caption_probe.as_ref().and_then(|probe| probe.band) else { return hidden; };
-    let band = to_screen(relative);
-    let mut occupied = host::occluding_frames(host.hwnd, own, band);
+    let Some(area) = caption_area(raw, usable, dpi) else { return hidden; };
+    let mut occupied = host::occluding_frames(host.hwnd, own, area);
     if slot.panel_open && visibility(slot.panel) { occupied.push(slot.panel.frame); }
     occupied.extend(covered);
-    title_bar(&preferences.bar_mode, logical_width(usable, dpi), band, dpi, preferences.bar_offset, &occupied, slot.bar_variant).unwrap_or(hidden)
+    let gaps = caption_gaps(area, dpi, preferences.bar_offset[1], &occupied);
+    let relative_gaps: Vec<_> = gaps.iter().map(|(left,right)| (left - raw.left, right - raw.left)).collect();
+    let logical = logical_width(usable,dpi);
+    let (target, desired) = preferred_rail(&preferences.bar_mode, logical, slot.bar_variant, dpi);
+    let place = |band: Frame| title_bar(&preferences.bar_mode, logical, band, dpi, preferences.bar_offset, &occupied, slot.bar_variant);
+    let now = Instant::now();
+    let first = slot.caption_probe.is_none();
+    let probe = slot.caption_probe.get_or_insert_with(|| CaptionProbe {
+        key, band: None, survey: CaptionSurvey::default(), started: now, attempted: now,
+        verified: now, gaps: Vec::new(), resume: false,
+    });
+    let geometry_changed = probe.key != key;
+    let refresh = geometry_changed || now.duration_since(probe.started) >= Duration::from_secs(6);
+    let displaced = probe.gaps != relative_gaps
+        && probe.band.map(to_screen).and_then(place).is_none_or(|(variant, _)| variant != target);
+    let retry = (probe.resume || displaced) && now.duration_since(probe.attempted) >= Duration::from_millis(500);
+    if first || refresh || retry {
+        let known = probe.band.filter(|_| !geometry_changed && probe.verified.elapsed() < Duration::from_secs(32)).map(to_screen);
+        if refresh {
+            probe.survey = CaptionSurvey::default();
+            probe.started = now;
+            probe.key = key;
+        }
+        let measurement = probe.survey.measure(host.hwnd, area, dpi, &gaps, known, desired);
+        probe.band = measurement.band.map(|frame| translated(frame, -raw.left, -raw.top));
+        probe.attempted = Instant::now();
+        if measurement.observed { probe.verified = probe.attempted; }
+        probe.resume = measurement.resume;
+        probe.gaps = relative_gaps;
+    }
+    let Some(band) = probe.band.map(to_screen) else { return hidden; };
+    place(band).unwrap_or(hidden)
 }
 
 fn position(slot: &mut Slot, status: &'static str, foreground: isize, own: &[isize], daily: bool, allow_passive: bool, preferences: &Preferences) -> &'static str {

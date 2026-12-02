@@ -94,79 +94,25 @@ fn bar_style(preference: &str, usable_dip: i32, previous: &str) -> &'static str 
     "complete"
 }
 
-// Electron reports its draggable title area as HTCAPTION. The tested Store
-// build draws custom caption buttons outside the system caption-button rect.
-pub fn caption_band(window: isize, frame: Frame, usable: Frame, dpi: u32, known: Option<Frame>) -> (Option<Frame>, bool) {
-    use std::time::{Duration, Instant};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HTCAPTION, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NCHITTEST};
-
+pub fn caption_area(frame: Frame, usable: Frame, dpi: u32) -> Option<Frame> {
     let top = frame.top + dip(7, dpi);
     let bottom = frame.top + dip(35, dpi);
-    if top < usable.top || bottom > usable.bottom { return (None, false); }
-    let rows = [top, frame.top + dip(14, dpi), frame.top + dip(21, dpi), frame.top + dip(28, dpi), bottom - 1];
-    let start = Instant::now();
-    let budget = Duration::from_millis(62);
-    let step = dip(6, dpi).max(1);
     let margin = dip(8, dpi);
-    let mut run_right = None;
-    let mut best = None;
-    let mut failed_query = false;
-    let mut contradicted = false;
-    let mut x = usable.right - margin;
-    while x >= usable.left + margin && start.elapsed() < budget {
-        let clear = rows.iter().all(|&y| {
-            if start.elapsed() >= budget {
-                failed_query = true;
-                return false;
-            }
-            let packed = usize::from(x as u16) | (usize::from(y as u16) << 16);
-            let mut result = 0usize;
-            let answered = unsafe { SendMessageTimeoutW(hwnd(window), WM_NCHITTEST, 0, packed as isize,
-                SMTO_ABORTIFHUNG | SMTO_BLOCK, 8, &mut result) };
-            if answered == 0 {
-                failed_query = true;
-                return false;
-            }
-            if result != HTCAPTION as usize {
-                contradicted |= known.is_some_and(|band| x >= band.left && x < band.right);
-                return false;
-            }
-            true
-        });
-        if failed_query { break; }
-        if clear {
-            let right = *run_right.get_or_insert(x);
-            let candidate = Frame { left: x + step, top, right: right - step, bottom };
-            if candidate.width() > 0 && best.is_none_or(|old: Frame| candidate.width() > old.width()) {
-                best = Some(candidate);
-                if candidate.width() >= dip(718, dpi) { break; }
-            }
-        } else {
-            run_right = None;
-        }
-        x -= step;
-    }
-    prefer_verified_caption(known, best, failed_query || start.elapsed() >= budget, contradicted)
+    (top >= usable.top && bottom <= usable.bottom && usable.width() > 2 * margin).then_some(Frame {
+        left: usable.left + margin, right: usable.right - margin, top, bottom,
+    })
 }
 
-fn prefer_verified_caption(known: Option<Frame>, observed: Option<Frame>, interrupted: bool, contradicted: bool) -> (Option<Frame>, bool) {
-    let retained = known.filter(|last| interrupted && !contradicted && observed.is_none_or(|band| band.width() < last.width()));
-    (retained.or(observed), retained.is_none())
-}
-
-pub fn title_bar(preference: &str, usable_dip: i32, band: Frame, dpi: u32, offsets: [i32; 2], occluders: &[Frame], previous: &str) -> Option<(&'static str, Frame)> {
-    let variant = bar_style(preference, usable_dip, previous);
-    let candidates = match variant {
-        "complete" => &[("complete",338),("compact",218),("entry",42)][..],
-        "compact" => &[("compact",218),("entry",42)],
-        "entry" => &[("entry",42)],
-        _ => &[],
-    };
+fn rail_vertical(band: Frame, dpi: u32, offset: i32) -> (i32, i32) {
     let height = dip(24,dpi).min(band.height());
-    if height <= 0 { return None; }
-    let top = (band.top + (band.height() - height)/2 + dip(offsets[1],dpi)).clamp(band.top, band.bottom - height);
+    let top = (band.top + (band.height() - height)/2 + dip(offset,dpi)).clamp(band.top, band.bottom - height);
+    (top, height)
+}
+
+pub fn caption_gaps(band: Frame, dpi: u32, offset: i32, occluders: &[Frame]) -> Vec<(i32, i32)> {
+    let (top,height) = rail_vertical(band, dpi, offset);
     let clearance = dip(5, dpi);
-    let mut gaps = vec![(band.left,band.right)];
+    let mut gaps = vec![(band.left, band.right)];
     for cover in occluders.iter().filter(|cover| cover.top < top + height && cover.bottom > top) {
         let mut next = Vec::with_capacity(gaps.len() + 1);
         let blocked = (cover.left.saturating_sub(clearance), cover.right.saturating_add(clearance));
@@ -179,12 +125,140 @@ pub fn title_bar(preference: &str, usable_dip: i32, band: Frame, dpi: u32, offse
         }
         gaps = next;
     }
+    gaps
+}
+
+pub struct CaptionResult {
+    pub band: Option<Frame>,
+    pub observed: bool,
+    pub resume: bool,
+}
+
+// Columns are relative to the host and survive a single six-second survey.
+// Unknown columns and native controls both split a usable run.
+#[derive(Default)]
+pub struct CaptionSurvey {
+    columns: Vec<Option<bool>>,
+}
+
+impl CaptionSurvey {
+    pub fn measure(&mut self, window: isize, area: Frame, dpi: u32, gaps: &[(i32,i32)], known: Option<Frame>, desired: i32) -> CaptionResult {
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, HTCAPTION, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NCHITTEST};
+
+        let start = Instant::now();
+        self.scan(area, dpi, gaps, known, desired, |x, y| {
+            if start.elapsed() >= Duration::from_millis(62) { return None; }
+            let packed = usize::from(x as u16) | (usize::from(y as u16) << 16);
+            let mut result = 0usize;
+            let answered = unsafe { SendMessageTimeoutW(hwnd(window), WM_NCHITTEST, 0, packed as isize,
+                SMTO_ABORTIFHUNG | SMTO_BLOCK, 8, &mut result) };
+            (answered != 0).then_some(result == HTCAPTION as usize)
+        })
+    }
+
+    fn scan(&mut self, area: Frame, dpi: u32, gaps: &[(i32,i32)], known: Option<Frame>, desired: i32, mut hit: impl FnMut(i32, i32) -> Option<bool>) -> CaptionResult {
+        let step = dip(6, dpi).max(1);
+        self.columns.resize((area.width() / step + 1) as usize, None);
+        let raw_top = area.top - dip(7, dpi);
+        let rows = [area.top, raw_top + dip(14,dpi), raw_top + dip(21,dpi), raw_top + dip(28,dpi), area.bottom - 1];
+        let mut ordered = gaps.to_vec();
+        // Search right-hand gaps first among those large enough for the requested rail.
+        ordered.sort_by_key(|&(left,right)| (right - left < desired + 2 * step, std::cmp::Reverse(right)));
+        let known = known.and_then(|band| gaps.iter().filter_map(|&(left,right)| {
+            band.intersect(Frame {left, right, ..area})
+        }).max_by_key(|gap| gap.width()));
+        // Recheck the last usable anchor first. If the deadline interrupts the outer
+        // sweep, these columns still make progress toward replacing the old evidence.
+        let warmup = known.filter(|band| band.width() >= desired).map(|band| {
+            ((band.left - 2 * step).max(area.left), (band.right + 2 * step).min(area.right))
+        });
+        let mut interrupted = false;
+        let mut progressed = false;
+        let mut best = None;
+        let mut contradicted = false;
+        for (warming, (left,right)) in warmup.into_iter().map(|gap| (true,gap))
+            .chain(ordered.into_iter().map(|gap| (false,gap))) {
+            let mut run_right = None;
+            let first = (area.right - right + step - 1) / step;
+            let last = (area.right - left) / step;
+            for index in first..=last {
+                let x = area.right - index * step;
+                let column = &mut self.columns[index as usize];
+                if column.is_none() && !interrupted {
+                    let mut clear = Some(true);
+                    for y in rows {
+                        match hit(x, y) {
+                            Some(true) => (),
+                            Some(false) => { clear = Some(false); break; }
+                            None => { interrupted = true; clear = None; break; }
+                        }
+                    }
+                    progressed |= clear.is_some();
+                    *column = clear;
+                }
+                if *column == Some(true) {
+                    let right = *run_right.get_or_insert(x);
+                    let candidate = Frame { left: x + step, right: right - step, ..area };
+                    if warming {
+                        if known.is_some_and(|band| candidate.left <= band.left && band.right <= candidate.right) {
+                            return CaptionResult { band: known, observed: true, resume: false };
+                        }
+                        continue;
+                    }
+                    if candidate.width() > 0 && best.is_none_or(|old: Frame| candidate.width() > old.width()) {
+                        best = Some(candidate);
+                        if candidate.width() >= dip(718,dpi) { break; }
+                    }
+                } else {
+                    contradicted |= *column == Some(false) && known.is_some_and(|band| x >= band.left && x < band.right);
+                    run_right = None;
+                }
+            }
+            if !warming && best.is_some_and(|band| band.width() >= desired) { break; }
+        }
+
+        // Compare space that is still usable beside today's overlays. A wide cached
+        // title band may now contain a badge that splits it into two narrow pieces.
+        let (band, observed) = prefer_verified_caption(known, best, interrupted, contradicted);
+        CaptionResult { band, observed, resume: interrupted && progressed }
+    }
+}
+
+fn prefer_verified_caption(known: Option<Frame>, observed: Option<Frame>, interrupted: bool, contradicted: bool) -> (Option<Frame>, bool) {
+    let retained = known.filter(|last| interrupted && !contradicted && observed.is_none_or(|band| band.width() < last.width()));
+    (retained.or(observed), retained.is_none())
+}
+
+fn bar_candidates(variant: &str) -> &'static [(&'static str, i32)] {
+    match variant {
+        "complete" => &[("complete",338),("compact",218),("entry",42)][..],
+        "compact" => &[("compact",218),("entry",42)],
+        "entry" => &[("entry",42)],
+        _ => &[],
+    }
+}
+
+fn min_bar_gap(variant: &str, span: i32, previous: &str, dpi: u32) -> i32 {
     let rank = |name: &str| match name { "complete" => 3, "compact" => 2, "entry" => 1, _ => 0 };
+    dip(span, dpi) + if rank(previous) != 0 && rank(variant) > rank(previous) { dip(BAR_HYSTERESIS, dpi) } else { 0 }
+}
+
+pub fn preferred_rail(preference: &str, usable_dip: i32, previous: &str, dpi: u32) -> (&'static str, i32) {
+    let variant = bar_style(preference, usable_dip, previous);
+    (variant, bar_candidates(variant).first().map_or(0, |&(_,span)| min_bar_gap(variant, span, previous, dpi)))
+}
+
+pub fn title_bar(preference: &str, usable_dip: i32, band: Frame, dpi: u32, offsets: [i32; 2], occluders: &[Frame], previous: &str) -> Option<(&'static str, Frame)> {
+    let candidates = bar_candidates(bar_style(preference, usable_dip, previous));
+    let (top,height) = rail_vertical(band, dpi, offsets[1]);
+    if height <= 0 { return None; }
+    let gaps = caption_gaps(band, dpi, offsets[1], occluders);
     for &(variant, span) in candidates {
         let width = dip(span, dpi);
         // Shrink immediately when measured safe space is lost. Expand only
         // with spare room so tiny changes at a caption edge do not flash.
-        let min_gap = width + if rank(previous) != 0 && rank(variant) > rank(previous) { dip(BAR_HYSTERESIS, dpi) } else { 0 };
+        let min_gap = min_bar_gap(variant, span, previous, dpi);
         let target = band.right - width - dip(18,dpi) + dip(offsets[0],dpi);
         if let Some(left) = gaps.iter().filter(|(left,right)| right - left >= min_gap)
             .map(|&(left,right)| target.clamp(left, right - width)).min_by_key(|&left| target.abs_diff(left))
@@ -329,6 +403,97 @@ mod tests {
         assert!(shifted.intersect(badge).is_none());
         assert_eq!(title_bar("complete", 1450, Frame { left: 1700, ..band }, 120, [0,0], &[badge], "").unwrap().0, "compact");
         assert!(title_bar("complete", 1450, band, 120, [0,0], &[band], "").is_none());
+    }
+
+    #[test]
+    fn caption_probe_finds_full_rail_beside_a_changing_badge() {
+        for dpi in [96, 120, 144] {
+            let px = |value| dip(value, dpi);
+            let host = Frame { left: 0, top: 0, right: px(1500), bottom: px(800) };
+            let mut previous = "complete";
+            let mut survey = CaptionSurvey::default();
+            for badge_right in [850, 1090, 850] {
+                let badge = Frame { left: px(720), top: 0, right: px(badge_right), bottom: px(40) };
+                let area = caption_area(host,host,dpi).unwrap();
+                let gaps = caption_gaps(area,dpi,0,&[badge]);
+                let result = survey.scan(area, dpi, &gaps, None, px(338),
+                    |x,_| Some((px(100)..px(1300)).contains(&x)));
+                let (mode, rail) = title_bar("complete", 1500, result.band.unwrap(), dpi, [0,0], &[badge], previous).unwrap();
+                assert_eq!(mode, "complete", "dpi={dpi}, badge_right={badge_right}");
+                assert!(rail.intersect(badge).is_none());
+                assert!(rail.left >= px(100) && rail.right < px(1300));
+                previous = mode;
+            }
+        }
+    }
+
+    #[test]
+    fn caption_checks_both_sides_of_native_controls_as_an_overlay_reappears() {
+        let host = Frame { left: 0, top: 0, right: 1350, bottom: 800 };
+        let area = caption_area(host, host, 96).unwrap();
+        let badge = Frame { left: 805, top: 0, right: 1035, bottom: 40 };
+        let mut known = None;
+        let mut stable = None;
+        for covers in [&[badge][..], &[], &[badge]] {
+            let mut survey = CaptionSurvey::default();
+            let gaps = caption_gaps(area,96,0,covers);
+            let measured = survey.scan(area,96,&gaps,known,338, |x,_|
+                Some((120..540).contains(&x) || (720..1170).contains(&x)));
+            let band = measured.band.unwrap();
+            let (mode,rail) = title_bar("complete",1350,band,96,[0,0],covers,"complete").unwrap();
+            assert_eq!(mode, "complete");
+            assert!((rail.left >= 120 && rail.right <= 540) || (rail.left >= 720 && rail.right <= 1170));
+            if !covers.is_empty() { assert!(rail.right <= 540); }
+            if let Some(anchor) = stable { assert_eq!(rail, anchor, "refresh while the badge briefly disappears"); }
+            stable = Some(rail);
+            known = Some(band);
+        }
+    }
+
+    #[test]
+    fn slow_caption_refresh_progresses_and_rejects_new_native_controls() {
+        let host = Frame { left: -1702, top: -200, right: -97, bottom: 700 };
+        let area = caption_area(host,host,120).unwrap();
+        let badge = Frame { left: -420, right: -280, top: -200, bottom: -155 };
+        let gaps = caption_gaps(area,120,0,&[badge]);
+        let mut survey = CaptionSurvey::default();
+        let mut known = None;
+        let desired = dip(338,120);
+        let mut completed = false;
+        for _ in 0..20 {
+            let mut budget = 78;
+            let measured = survey.scan(area,120,&gaps,known,desired,|x,_| {
+                budget -= 1;
+                (budget >= 0).then_some((-1291..-283).contains(&x))
+            });
+            known = measured.band;
+            if !measured.resume { completed = true; break; }
+        }
+        assert!(completed, "a time-limited survey must advance across successive polls");
+        let old = known.unwrap();
+        let (mode,rail) = title_bar("complete",1284,old,120,[0,0],&[badge],"complete").unwrap();
+        assert_eq!(mode, "complete");
+        assert!(rail.right <= badge.left - dip(5,120));
+
+        let mut fresh = CaptionSurvey::default();
+        let mut calls = 0;
+        let partial = fresh.scan(area,120,&gaps,Some(old),desired,|x,_| {
+            calls += 1;
+            if calls == 1 { assert!(x <= old.right + 2 * dip(6,120)); }
+            (calls <= 70).then_some(true)
+        });
+        assert_eq!(partial.band, Some(old));
+        assert!(!partial.observed && partial.resume);
+        let hung = fresh.scan(area,120,&gaps,Some(old),desired,|_,_| None);
+        assert!(!hung.resume && !hung.observed);
+
+        let native_left = old.right - 36;
+        let mut changed = CaptionSurvey::default();
+        let next = changed.scan(area,120,&gaps,Some(old),desired,
+            |x,_| Some((-1291..native_left).contains(&x)));
+        let (mode,moved) = title_bar("complete",1284,next.band.unwrap(),120,[0,0],&[badge],"complete").unwrap();
+        assert_eq!(mode, "complete");
+        assert!(moved.right <= native_left);
     }
 
     #[test]
