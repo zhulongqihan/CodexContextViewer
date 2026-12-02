@@ -69,7 +69,16 @@ struct ServiceState {
 }
 
 impl ServiceState {
+    fn active_requests(&self) -> Vec<Request> {
+        self.slots.values().filter(|slot| slot.seen.is_some_and(|seen| seen.elapsed() < Duration::from_secs(2)))
+            .map(|slot| slot.request.clone()).collect()
+    }
+
     fn expire_view_caches(&mut self) {
+        if self.ledger_seen.is_some_and(|seen| seen.elapsed() >= WORKBENCH_CACHE_IDLE) {
+            self.ledger = Value::Null;
+            self.ledger_seen = None;
+        }
         if self.analytics_seen.is_some_and(|seen| seen.elapsed() >= ANALYTICS_CACHE_IDLE) {
             self.analytics = Arc::new(Value::Null);
             self.analytics_seen = None;
@@ -101,10 +110,26 @@ struct Slot {
     request: Request,
     view: Value,
     updated: Option<Instant>,
-    seen: Instant,
+    seen: Option<Instant>,
 }
 
 impl Services {
+    pub fn window_changed(&self, alias: &str, target: Option<&HostTarget>, generation: u64) {
+        let mut state = self.shared.lock().expect("service state");
+        if !state.enabled || state.stopping { return; }
+        if let Some(host) = target {
+            slot_for(&mut state.slots, host, generation, Instant::now());
+            drop(state);
+            self.signal();
+        } else if let Some(slot) = state.slots.get_mut(alias) {
+            slot.seen = None;
+            slot.updated = None;
+            slot.request.binding_generation = generation;
+            slot.request.revision = slot.request.revision.wrapping_add(1);
+            slot.view = unknown("identity-verification-pending", generation);
+        }
+    }
+
     pub fn new(
         data_root: Option<PathBuf>,
         identity_worker: Option<PathBuf>,
@@ -181,6 +206,11 @@ impl Services {
         let mut inner = self.shared.lock().expect("service state");
         if !inner.enabled || inner.stopping {
             return unknown(if self.resume_source.is_some() || crate::rollouts_disabled() { "read-only-source-disabled" } else { "rollout-source-unavailable" }, binding_generation);
+        }
+        if let Some(slot) = inner.slots.get(&host.alias) {
+            if binding_generation < slot.request.binding_generation {
+                return unknown("binding-generation-moved", slot.request.binding_generation);
+            }
         }
         let history = inner.history.clone();
         let indexing = inner.indexing || (!inner.source_open && !inner.source_failed);
@@ -430,7 +460,7 @@ fn slot_for<'a>(
         },
         view: unknown("identity-verification-pending", generation),
         updated: None,
-        seen: now,
+        seen: Some(now),
     });
     let unchanged_host = same_host(&slot.request.host, host);
     if !unchanged_host || slot.request.binding_generation != generation {
@@ -448,7 +478,7 @@ fn slot_for<'a>(
         slot.updated = None;
         slot.view = unknown("identity-verification-pending", generation);
     }
-    slot.seen = now;
+    slot.seen = Some(now);
     slot
 }
 
@@ -967,29 +997,22 @@ fn loop_worker(
     loop {
         let seeding = live && collector.as_ref().is_none_or(Collector::active_seeding_pending);
         let _ = wake.recv_timeout(Duration::from_millis(if seeding { 30 } else { 160 }));
-        let (requests, refresh, statistics_epoch) = {
+        let (refresh, statistics_epoch) = {
             let mut state = state.lock().expect("service state");
             if state.stopping {
                 break;
             }
             state.expire_view_caches();
             let refresh = std::mem::take(&mut state.refresh_requested);
-            let requests = state
-                .slots
-                .values()
-                .filter(|slot| slot.seen.elapsed() < Duration::from_secs(2))
-                .map(|slot| slot.request.clone())
-                .collect::<Vec<_>>();
-            (requests, refresh, state.statistics_epoch)
+            if allowed.is_some() && !refresh && state.active_requests().is_empty() { continue; }
+            (refresh, state.statistics_epoch)
         };
-        if requests.is_empty() && allowed.is_some() && !refresh {
-            continue;
-        }
         if collector.is_none() {
             collector = open();
         }
         let Some(collector) = &mut collector else {
             state.lock().expect("service state").source_failed = true;
+            let requests = state.lock().expect("service state").active_requests();
             for request in requests {
                 publish(
                     &state,
@@ -1004,6 +1027,7 @@ fn loop_worker(
         }
         if collector.refresh().is_err() {
             state.lock().expect("service state").source_failed = true;
+            let requests = state.lock().expect("service state").active_requests();
             for request in requests {
                 publish(
                     &state,
@@ -1026,57 +1050,6 @@ fn loop_worker(
             current.history_indexing = collector.history_indexing();
             current.indexed_count = collector.diagnostics().indexed_sessions;
             current.candidate_count = collector.candidate_count();
-        }
-        let revision = collector.catalog_revision();
-        let missing_ledger = {
-            let current = state.lock().expect("service state");
-            current.ledger.is_null() && current.ledger_seen.is_some_and(|seen| seen.elapsed() < Duration::from_secs(3))
-        };
-        if catalog_revision != Some(revision) || missing_ledger {
-            let history = Arc::new(session_history(collector));
-            let ledger = collector.ledger_snapshot();
-            let mut current = state.lock().expect("service state");
-            current.history = history;
-            if current.statistics_epoch == statistics_epoch { current.ledger = ledger; }
-            catalog_revision = Some(revision);
-        }
-        let (want_analytics, missing_workbench) = {
-            let state = state.lock().expect("service state");
-            let needs = state.workbench_seen.iter()
-                .filter(|(_, seen)| seen.elapsed() < WORKBENCH_CACHE_IDLE)
-                .filter_map(|(id, _)| {
-                    let revision = collector.session(id)?.generation;
-                    state.workbench.get(id).is_none_or(|(cached, _)| *cached != revision)
-                        .then(|| (id.clone(), revision))
-                })
-                .collect::<Vec<_>>();
-            let want = state.analytics_seen.is_some_and(|seen| seen.elapsed() < ANALYTICS_CACHE_IDLE);
-            if state.analytics.is_null() { analytics_revision = None; }
-            (want, needs)
-        };
-        if want_analytics && analytics_revision != Some(revision)
-            && last_analytics.is_none_or(|at| at.elapsed() >= Duration::from_millis(750))
-        {
-            let snapshot = collector.workbench_analytics();
-            let mut current = state.lock().expect("service state");
-            if current.statistics_epoch == statistics_epoch
-                && current.analytics_seen.is_some_and(|seen| seen.elapsed() < ANALYTICS_CACHE_IDLE)
-            {
-                current.analytics = Arc::new(snapshot);
-                current.analytics_version = current.analytics_version.wrapping_add(1);
-                analytics_revision = Some(revision);
-                last_analytics = Some(Instant::now());
-            }
-        }
-        for (id, revision) in missing_workbench {
-            if let Some(view) = collector.workbench_snapshot(&id) {
-                let mut current = state.lock().expect("service state");
-                if current.statistics_epoch == statistics_epoch
-                    && current.workbench_seen.get(&id).is_some_and(|seen| seen.elapsed() < WORKBENCH_CACHE_IDLE)
-                {
-                    current.workbench.insert(id, (revision, view));
-                }
-            }
         }
         if automatic_index && worker.is_none() && Instant::now() >= retry_worker_at {
             worker = identity_path
@@ -1110,6 +1083,9 @@ fn loop_worker(
                 collector.take_messages(&id);
             }
         }
+        // A window can change while the catalog is being refreshed. Sample the
+        // latest requested generation, not the one seen at the start of the loop.
+        let requests = state.lock().expect("service state").active_requests();
         for request in requests {
             let generation = request.binding_generation;
             let mut sample_ms = None;
@@ -1197,6 +1173,60 @@ fn loop_worker(
             value["sampleMillis"] = json!(sample_ms);
             publish(&state, &request, value);
         }
+        let revision = collector.catalog_revision();
+        let changed = catalog_revision != Some(revision);
+        if changed {
+            let history = Arc::new(session_history(collector));
+            state.lock().expect("service state").history = history;
+            catalog_revision = Some(revision);
+        }
+        let needs_ledger = {
+            let current = state.lock().expect("service state");
+            current.ledger_seen.is_some() && (current.ledger.is_null() || changed)
+        };
+        if needs_ledger {
+            let ledger = collector.ledger_snapshot();
+            let mut current = state.lock().expect("service state");
+            if current.statistics_epoch == statistics_epoch { current.ledger = ledger; }
+        }
+        let (want_analytics, missing_workbench) = {
+            let state = state.lock().expect("service state");
+            let needs = state.workbench_seen.iter()
+                .filter(|(_, seen)| seen.elapsed() < WORKBENCH_CACHE_IDLE)
+                .filter_map(|(id, _)| {
+                    let revision = collector.session(id)?.generation;
+                    state.workbench.get(id).is_none_or(|(cached, _)| *cached != revision)
+                        .then(|| (id.clone(), revision))
+                })
+                .collect::<Vec<_>>();
+            let want = state.analytics_seen.is_some_and(|seen| seen.elapsed() < ANALYTICS_CACHE_IDLE);
+            if state.analytics.is_null() { analytics_revision = None; }
+            (want, needs)
+        };
+        if want_analytics && analytics_revision != Some(revision)
+            && last_analytics.is_none_or(|at| at.elapsed() >= Duration::from_millis(750))
+        {
+            let snapshot = collector.workbench_analytics();
+            let mut current = state.lock().expect("service state");
+            if current.statistics_epoch == statistics_epoch
+                && current.analytics_seen.is_some_and(|seen| seen.elapsed() < ANALYTICS_CACHE_IDLE)
+            {
+                current.analytics = Arc::new(snapshot);
+                current.analytics_version = current.analytics_version.wrapping_add(1);
+                analytics_revision = Some(revision);
+                last_analytics = Some(Instant::now());
+            }
+        }
+        for (id, revision) in missing_workbench {
+            if let Some(view) = collector.workbench_snapshot(&id) {
+                let mut current = state.lock().expect("service state");
+                if current.statistics_epoch == statistics_epoch
+                    && current.workbench_seen.get(&id).is_some_and(|seen| seen.elapsed() < WORKBENCH_CACHE_IDLE)
+                {
+                    current.workbench.insert(id, (revision, view));
+                }
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -1270,6 +1300,40 @@ mod tests {
         assert_eq!(next["reason"], "candidate-record-unavailable");
         assert_eq!(next["bindingGeneration"], 2);
         assert!(next["usage"].is_null());
+    }
+
+    #[test]
+    fn foreground_switch_starts_the_new_generation_before_the_first_webview_poll() {
+        let service = Services::new(None, None, crate::runtime_root());
+        let first = target();
+        let second = HostTarget { alias: "B".into(), hwnd: 8, ..first.clone() };
+        let old_request = {
+            let mut state = service.shared.lock().unwrap();
+            state.enabled = true;
+            slot_for(&mut state.slots, &first, 1, Instant::now()).request.clone()
+        };
+        service.window_changed("A", None, 2);
+        service.window_changed("B", Some(&second), 3);
+        publish(&service.shared, &old_request, json!({"status":"bound","usage":{"contextTokens":7}}));
+        let (published_old, prepared) = {
+            let state = service.shared.lock().unwrap();
+            (state.slots["A"].updated.is_some(), state.slots.get("B")
+                .map(|slot| (slot.request.binding_generation, slot.view["usage"].is_null())))
+        };
+        assert!(!published_old, "a background probe was published after switching");
+        assert_eq!(prepared, Some((3, true)), "foreground still waiting for the WebView");
+        service.snapshot(Some(&first), 1);
+        let pending = service.shared.lock().unwrap().active_requests();
+        assert_eq!(pending.len(), 1, "a late WebView poll must not reactivate the background window");
+        assert_eq!(pending[0].host.hwnd, second.hwnd);
+        let replacement = HostTarget { hwnd: 9, window_generation: 2, ..second.clone() };
+        service.window_changed("B", Some(&replacement), 4);
+        let late = service.snapshot(Some(&second), 3);
+        assert_eq!(late["bindingGeneration"], 4);
+        assert!(late["usage"].is_null());
+        let pending = service.shared.lock().unwrap().active_requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].host.hwnd, replacement.hwnd);
     }
 
     #[test]
@@ -1383,11 +1447,20 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         let health = service.collection_health();
+        let built_before_open = !service.shared.lock().unwrap().ledger.is_null();
+        service.ledger_snapshot();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while service.shared.lock().unwrap().ledger.is_null() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        let built_after_open = !service.shared.lock().unwrap().ledger.is_null();
         service.shutdown();
         assert_eq!(folder.parent(), Some(runtime));
         std::fs::remove_dir(folder).unwrap();
         assert_eq!(health["enabled"], true);
         assert_eq!(health["sourceOpen"], true);
+        assert!(!built_before_open, "an unopened ledger consumed a foreground collection cycle");
+        assert!(built_after_open, "the first request must wake the ledger builder");
         let restricted = Services::new(None, None, runtime);
         assert_eq!(restricted.resume_from(|| panic!("a restricted process cannot resolve a source")), Err("collection-resume-unavailable".into()));
     }

@@ -68,6 +68,7 @@ struct Surface {
     frame: Frame,
     shape: Shape,
     region_applied: bool,
+    orb_label: Option<Frame>,
     ready: bool,
 }
 
@@ -115,6 +116,13 @@ struct Slot {
     transition_samples: u64,
     transition_max_dip: f64,
     focus_returns: u64,
+}
+
+impl Slot {
+    fn set_orb_expanded(&mut self, expanded: bool) {
+        if self.orb.orb_label.take().is_some() { self.orb.region_applied = false; }
+        self.expanded = expanded;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +251,7 @@ fn dock_surface(slot: &mut Slot, kind: DockKind) -> &mut Surface {
 fn clear_transient(slot: &mut Slot) {
     slot.panel_open = false;
     slot.panel_focus_ready = false;
-    slot.expanded = false;
+    slot.set_orb_expanded(false);
     slot.orb_returns_to_host = false;
     slot.dragging = None;
     slot.native_drag = None;
@@ -337,12 +345,15 @@ fn ensure_shape(surface: &mut Surface, shape: Shape, width: i32, height: i32) ->
                         }
                         DeleteObject(petal);
                     }
-                    if daily {
-                        let label = CreateRoundRectRgn(dip(14, dpi), dip(128, dpi), width - dip(14, dpi), height, dip(9, dpi), dip(9, dpi));
-                        if !label.is_null() {
-                            let _ = CombineRgn(region, region, label, RGN_OR);
-                            DeleteObject(label);
+                    if let Some(bounds) = surface.orb_label.filter(|_| daily) {
+                        let label = CreateRoundRectRgn(dip(bounds.left,dpi), dip(bounds.top,dpi),
+                            dip(bounds.right,dpi), dip(bounds.bottom,dpi), dip(8,dpi), dip(8,dpi));
+                        if label.is_null() || CombineRgn(region, region, label, RGN_OR) == 0 {
+                            if !label.is_null() { DeleteObject(label); }
+                            DeleteObject(region);
+                            return false;
                         }
+                        DeleteObject(label);
                     }
                 }
                 region
@@ -481,6 +492,27 @@ fn preferred_orb(usable: Frame, dpi: u32, preferences: &Preferences) -> Frame {
     orb_frame(usable, dpi, preferences.orb_position.map(|[x, y]| (x, y)), true)
 }
 
+const ORB_LABEL_SPACE: i32 = 208;
+
+fn orb_menu_fits(usable: Frame, dpi: u32) -> bool {
+    usable.width() >= dip(370, dpi) && usable.height() >= dip(ORB_LABEL_SPACE + 120, dpi)
+}
+
+// Stored positions describe the original 144-DIP orb. Reserve label room
+// symmetrically around its center, then keep the entire menu inside the host.
+fn orb_window_frame(anchor: Frame, usable: Frame, dpi: u32) -> Frame {
+    if !orb_menu_fits(usable,dpi) { return anchor; }
+    let edge = dip(ORB_LABEL_SPACE,dpi);
+    let left = (anchor.left + anchor.width()/2 - edge/2).clamp(usable.left, usable.right - edge);
+    let top = (anchor.top + anchor.height()/2 - edge/2).clamp(usable.top, usable.bottom - edge);
+    pane_frame(left, top, edge, edge)
+}
+
+fn orb_anchor_frame(window: Frame, dpi: u32) -> Frame {
+    let edge = dip(144,dpi);
+    pane_frame(window.left + window.width()/2 - edge/2, window.top + window.height()/2 - edge/2, edge, edge)
+}
+
 fn orb_occlusion_frame(orb: Frame, dpi: u32, daily: bool, expanded: bool) -> Frame {
     if !daily || expanded { return orb; }
     let center = orb.width().min(orb.height()) / 2;
@@ -509,6 +541,20 @@ fn record_invalidation(metrics: &mut Metrics, alias: &str, generation: u64, caus
 
 fn notify_invalidations(app: &AppHandle, invalidations: Vec<(String, u64)>) {
     for (alias, generation) in invalidations {
+        let shared = app.state::<Shared>();
+        {
+            let session = shared.session.lock().unwrap();
+            let slot = &session.slots[&alias];
+            if slot.binding_generation != generation { continue; }
+            if session.mode == Mode::Daily {
+                let foreground = unsafe { GetForegroundWindow() } as isize;
+                let target = slot.host.as_ref().filter(|host| slot.usable.is_some()
+                    && daily_identity_focus(slot, host.hwnd, foreground)
+                    && (foreground != slot.orb.window || slot.orb_returns_to_host)
+                    && [slot.bar, slot.orb, slot.panel, slot.companion, slot.workspace].into_iter().any(visibility));
+                shared.services.window_changed(&alias, target, generation);
+            }
+        }
         let script = format!("window.dispatchEvent(new CustomEvent('ccv-binding-invalidated', {{ detail: {generation} }}));");
         for kind in ["bar", "orb", "panel", "workspace", "companion"] {
             if let Some(window) = app.get_webview_window(&format!("{kind}-{alias}")) {
@@ -588,7 +634,7 @@ fn apply_update(session: &mut Session, mut update: Update) -> Vec<(String, u64)>
                 slot.route = "context";
                 slot.view_state = Value::Null;
             }
-            slot.expanded = false;
+            slot.set_orb_expanded(false);
             if daily { orb_keyboard(slot.orb, false); }
             slot.dragging = None;
             slot.native_drag = None;
@@ -607,7 +653,7 @@ fn apply_update(session: &mut Session, mut update: Update) -> Vec<(String, u64)>
         }
         if daily && (update.pointer_press == next.map(|target| target.hwnd) && update.pointer_press.is_some()
             || session.last.foreground == slot.orb.window && update.foreground != slot.orb.window && slot.dragging.is_none() && slot.native_drag.is_none()) {
-            slot.expanded = false;
+            slot.set_orb_expanded(false);
             slot.orb_returns_to_host = false;
             orb_keyboard(slot.orb, false);
         }
@@ -789,7 +835,7 @@ fn position(slot: &mut Slot, status: &'static str, foreground: isize, own: &[isi
         slot.panel_open = false;
         slot.panel_focus_ready = false;
         slot.panel_returns_to_host = false;
-        slot.expanded = false;
+        slot.set_orb_expanded(false);
         slot.orb_returns_to_host = false;
         slot.native_drag = None;
         orb_keyboard(slot.orb, false);
@@ -823,7 +869,13 @@ fn position(slot: &mut Slot, status: &'static str, foreground: isize, own: &[isi
     let (variant, bar) = rail_placement(slot, usable, dpi, daily, preferences, own, companion);
     slot.bar_variant = variant;
     let width = bar.width();
-    let orb = if daily { preferred_orb(usable, dpi, preferences) } else { orb_frame(usable, dpi, slot.dragged, false) };
+    let orb = if daily {
+        if !orb_menu_fits(usable,dpi) && slot.expanded {
+            slot.set_orb_expanded(false);
+            orb_keyboard(slot.orb, false);
+        }
+        orb_window_frame(preferred_orb(usable, dpi, preferences), usable, dpi)
+    } else { orb_frame(usable, dpi, slot.dragged, false) };
     let rail_occluded = !daily && width > 0 && host::obscured(host, own, bar);
     if rail_occluded && !daily {
         hide_nonpanel(slot);
@@ -980,6 +1032,53 @@ mod movement_tests {
     }
 
     #[test]
+    fn orb_labels_fit_at_host_edges_and_share_the_rendered_hit_region() {
+        use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, PtInRegion};
+        for dpi in [96,120,144] {
+            let host = pane_frame(-1350, -190, dip(1060,dpi), dip(750,dpi));
+            let edge = dip(144,dpi);
+            for (x,y) in [(host.left,host.top), (host.right-edge,host.bottom-edge)] {
+                let anchor = pane_frame(x,y,edge,edge);
+                let window = orb_window_frame(anchor,host,dpi);
+                assert_eq!(window.intersect(host),Some(window));
+                assert_eq!(orb_window_frame(orb_anchor_frame(window,dpi),host,dpi),window);
+            }
+            let class = "STATIC\0".encode_utf16().collect::<Vec<_>>();
+            let n = dip(ORB_LABEL_SPACE,dpi);
+            unsafe {
+                let window = CreateWindowExW(WS_EX_NOACTIVATE, class.as_ptr(), std::ptr::null(), WS_POPUP,
+                    0,0,n,n,std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null_mut(),std::ptr::null());
+                assert!(!window.is_null());
+                let mut orb = Surface {window:window as isize,..Surface::default()};
+                let shape = Shape::Orb(dpi,true,true);
+                let region = CreateRectRgn(0,0,0,0);
+                let label = pane_frame(17,43,68,19);
+                for visible in [false,true,false] {
+                    orb.orb_label = visible.then_some(label);
+                    assert!(ensure_shape(&mut orb,shape,n,n));
+                    assert!(GetWindowRgn(window,region) > 0);
+                    assert_eq!(PtInRegion(region,dip(40,dpi),dip(50,dpi)) != 0, visible);
+                    assert_ne!(PtInRegion(region,n/2,n/2),0);
+                    assert_eq!(PtInRegion(region,dip(10,dpi),dip(10,dpi)),0);
+                }
+                let mut slot = Slot {orb, expanded:true, ..Slot::default()};
+                slot.orb.orb_label = Some(label);
+                slot.orb.region_applied = true;
+                clear_transient(&mut slot);
+                assert!(!slot.expanded);
+                assert!(slot.orb.orb_label.is_none() && !slot.orb.region_applied);
+                slot.set_orb_expanded(true);
+                assert!(ensure_shape(&mut slot.orb,shape,n,n));
+                assert!(GetWindowRgn(window,region) > 0);
+                assert_eq!(PtInRegion(region,dip(40,dpi),dip(50,dpi)),0,
+                    "a native reopen must exclude the old caption before the next WebView update");
+                DeleteObject(region);
+                DestroyWindow(window);
+            }
+        }
+    }
+
+    #[test]
     fn queued_motion_uses_latest_pointer_and_keeps_content_invalidations() {
         let mut mailbox = PendingTracking::default();
         let now = Instant::now();
@@ -1106,7 +1205,7 @@ fn gate_snapshot(window: WebviewWindow, shared: State<'_, Shared>) -> Value {
                 "surfaceHandoff": slot.handoff_surface == Some("panel"),
                 "scope": scope_view(slot, alias, slot.host.as_ref(), &Value::Null),
                 "companionNeedsSpace": needs_companion_space(slot),
-                "orbNarrow": slot.usable.is_some_and(|bounds| logical_width(bounds, slot.dpi) < 370),
+                "orbNarrow": slot.usable.is_some_and(|bounds| !orb_menu_fits(bounds, slot.dpi)),
                 "hostTheme": slot.host.as_ref().and_then(host::dark_theme),
         });
         let collect = slot.usable.is_some() && (session.mode != Mode::Daily || (shown && slot.host.as_ref().is_some_and(|host| {
@@ -1839,7 +1938,9 @@ fn pointer() -> Option<POINT> {
 
 fn drag_origin(slot: &Slot, coordinates: Option<(f64, f64)>) -> Option<POINT> {
     let frame = slot.orb.frame;
-    if let Some((x, y)) = coordinates.filter(|(x, y)| (58.0..=86.0).contains(x) && (50.0..=69.0).contains(y)) {
+    let half_width = f64::from(frame.width()) * 48.0 / f64::from(slot.dpi.max(1));
+    if let Some((x, y)) = coordinates.filter(|(x, y)| (-14.0..=14.0).contains(&(x-half_width))
+        && (-22.0..=-3.0).contains(&(y-half_width))) {
         let scale = f64::from(slot.dpi) / 96.0;
         Some(POINT { x: frame.left + (x * scale).round() as i32, y: frame.top + (y * scale).round() as i32 })
     } else {
@@ -1853,20 +1954,21 @@ fn track_native_orb(slot: &mut Slot, point: POINT, foreground: isize) -> bool {
     let Some(drag) = slot.native_drag.as_mut() else { return false; };
     let dx = point.x - drag.started.x;
     let dy = point.y - drag.started.y;
+    let Some(usable) = slot.usable else { return false; };
+    let destination = orb_landing(drag, point, usable);
     if !drag.moved {
         let gap = i64::from(dip(5, slot.dpi));
         if i64::from(dx).pow(2) + i64::from(dy).pow(2) <= gap.pow(2) { return false; }
         drag.moved = true;
         if slot.expanded {
-            slot.expanded = false;
+            slot.set_orb_expanded(false);
             let frame = slot.orb.frame;
             // Collapse the hit region once at drag start, never on a movement tick.
             let shape = Shape::Orb(slot.dpi, false, true);
-            if ensure_shape(&mut slot.orb, shape, frame.width(), frame.height()) { slot.orb.shape = shape; }
+            slot.orb.region_applied = ensure_shape(&mut slot.orb, shape, frame.width(), frame.height());
+            if slot.orb.region_applied { slot.orb.shape = shape; }
         }
     }
-    let Some(usable) = slot.usable else { return false; };
-    let destination = orb_landing(drag, point, usable);
     move_surface(&mut slot.orb, destination)
 }
 
@@ -1881,7 +1983,7 @@ fn finish_native_orb(slot: &mut Slot, point: POINT, foreground: isize, preferenc
     if let Some(usable) = slot.usable {
         let mut updated = preferences.clone();
         updated.orb_position = None;
-        updated.orb_position_ratio = Some(orb_ratio(slot.orb.frame, usable));
+        updated.orb_position_ratio = Some(orb_ratio(orb_anchor_frame(slot.orb.frame, slot.dpi), usable));
         updated.save(&preferences_path()).map_err(|_| "settings-save-failed")?;
         *preferences = updated;
     }
@@ -1917,7 +2019,7 @@ fn apply_action(session: &mut Session, label: &str, action: &str, coordinates: O
     match action {
         "ready" => { surface_mut(slot, label).ready = true; }
         "toggle-orb" if label.starts_with("orb-") => {
-            slot.expanded = !slot.expanded;
+            slot.set_orb_expanded(!slot.expanded);
             if daily && slot.expanded && slot.panel_open && is_menu(slot.route) {
                 slot.panel_open = false;
                 hide(slot.panel);
@@ -1967,7 +2069,7 @@ fn apply_action(session: &mut Session, label: &str, action: &str, coordinates: O
         "orb-hide" | "orb-show" if daily => {
             session.preferences.orb_visible = action == "orb-show";
             session.preferences.save(&preferences_path()).map_err(|_| "settings-save-failed")?;
-            slot.expanded = false;
+            slot.set_orb_expanded(false);
         }
         "open-panel" if slot.host.is_some() && slot.usable.is_some() => {
             let foreground = unsafe { GetForegroundWindow() } as isize;
@@ -1989,7 +2091,7 @@ fn apply_action(session: &mut Session, label: &str, action: &str, coordinates: O
             }
             slot.panel_open = true;
             if daily {
-                slot.expanded = false;
+                slot.set_orb_expanded(false);
                 orb_keyboard(slot.orb, false);
             }
             unsafe { SetForegroundWindow(hwnd(slot.panel.window)) };
@@ -2014,6 +2116,32 @@ fn apply_action(session: &mut Session, label: &str, action: &str, coordinates: O
     }
     let update = session.last.clone();
     Ok(apply_update(session, update))
+}
+
+#[tauri::command]
+fn gate_orb_label(window: WebviewWindow, shared: State<'_,Shared>, bounds: Option<[i32;4]>) -> Result<(),String> {
+    let mut session = shared.session.lock().unwrap();
+    let alias = window.label().strip_prefix("orb-").ok_or("unknown-surface")?;
+    let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
+    if !window.hwnd().is_ok_and(|h| h.0 as isize == slot.orb.window) { return Err("unknown-surface".into()); }
+    let label = match bounds {
+        Some([left,top,right,bottom]) if slot.expanded => {
+            if left < 0 || top < 0 || right > ORB_LABEL_SPACE || bottom > ORB_LABEL_SPACE ||
+                left >= right || top >= bottom || right-left > 132 || bottom-top > 24 {
+                return Err("invalid-label-bounds".into());
+            }
+            Some(Frame {left,top,right,bottom})
+        }
+        _ => None,
+    };
+    let orb = &mut slot.orb;
+    if orb.orb_label != label {
+        orb.orb_label = label;
+        if matches!(orb.shape, Shape::Orb(_,true,true)) {
+            orb.region_applied = ensure_shape(orb,orb.shape,orb.frame.width(),orb.frame.height());
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2093,7 +2221,7 @@ fn gate_preferences(app: AppHandle, shared: State<'_, Shared>, patch: Value) -> 
         let next = session.preferences.merged(patch)?;
         next.save(&preferences_path()).map_err(|_| "settings-save-failed")?;
         session.preferences = next.clone();
-        if !next.orb_visible { for slot in session.slots.values_mut() { slot.expanded = false; } }
+        if !next.orb_visible { for slot in session.slots.values_mut() { slot.set_orb_expanded(false); } }
         if next.orb_visible { hide_orb_notice(&mut session); }
         let update = session.last.clone();
         (next, apply_update(&mut session, update))
@@ -2327,7 +2455,7 @@ fn create_surface(app: &AppHandle, folder: &Path, kind: &str, alias: &str, mode:
         json!({"surface": kind, "windowAlias": alias}), !daily);
     let (width, height) = match kind {
         "bar" => (if daily { 338 } else { BAR_WIDTH }, BAR_HEIGHT),
-        "orb" => if daily { (144,144) } else { (ORB_EDGE, ORB_EDGE) },
+        "orb" => if daily { (ORB_LABEL_SPACE,ORB_LABEL_SPACE) } else { (ORB_EDGE, ORB_EDGE) },
         "workspace" => (1260, 860),
         "companion" => (484, 710),
         "control" => (390, 255),
@@ -2565,7 +2693,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
             workbench_layout: Mutex::new(if mode == Mode::Daily && !integration { crate::workbench_store::load_layout() } else { Value::Null }),
             analytics_settings: Mutex::new(if mode == Mode::Daily && !integration { crate::m3_settings::read() } else { Value::Null }),
             integration_targets: integration_targets.clone() })
-        .invoke_handler(tauri::generate_handler![gate_snapshot, gate_action, gate_rendered, gate_pin, gate_unpin,
+        .invoke_handler(tauri::generate_handler![gate_snapshot, gate_action, gate_orb_label, gate_rendered, gate_pin, gate_unpin,
             gate_navigate, gate_preferences, gate_pin_recent, gate_search_sessions, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
             gate_control_snapshot, gate_control_action, gate_surface_state,
             gate_m3_snapshot, gate_m3_analytics, gate_m3_archive_preview, gate_m3_action, gate_m3_fixture_ack, release_state, release_action])

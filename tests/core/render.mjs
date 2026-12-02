@@ -46,8 +46,8 @@ const fixture = {
       speed:{latencyMs:9180,timeToFirstTokenMs:790,tokensPerSecond:128.2,model:"gpt-6.2-sol",scope:"turn",basis:"client-observed-turn"},pricing}}
 };
 
-async function open(surface, width, height, route="context", overrides={}) {
-  const context = await browser.newContext({viewport:{width,height},colorScheme:"light"});
+async function open(surface, width, height, route="context", overrides={}, deviceScaleFactor=1) {
+  const context = await browser.newContext({viewport:{width,height},colorScheme:"light",deviceScaleFactor});
   await context.route("**/*", entry => entry.request().url().startsWith(`http://127.0.0.1:${host.address().port}/`) ? entry.continue() : entry.abort());
   await context.addInitScript(({surface, fixture, route, overrides, target, older}) => {
     window.CCV_GATE = {surface, windowAlias:overrides.windowAlias ?? "A"};
@@ -108,9 +108,51 @@ try {
   const quota = bar.locator('button[data-route="quota"]');
   await quota.click();
   assert.equal(await bar.locator('button[data-route="tokens"] .ccv-rail-reading').textContent(),"185K");
-  const clipped = surface => surface.locator('.ccv-rail-reading').evaluateAll(nodes => nodes
-    .filter(node => node.getBoundingClientRect().height > 0 && node.scrollWidth > node.clientWidth + 1)
-    .map(node => [node.parentElement.dataset.route,node.textContent,node.scrollWidth,node.clientWidth]));
+  const clipped = surface => surface.locator('.ccv-rail-reading').evaluateAll(nodes => nodes.flatMap(node => {
+    const button = node.parentElement.getBoundingClientRect();
+    if (!button.height) return [];
+    const range = document.createRange();
+    range.selectNodeContents(node);
+    const ink = range.getBoundingClientRect();
+    return ink.right > button.right + 0.5 || ink.left < button.left - 0.5 || node.scrollWidth > node.clientWidth + 1
+      ? [[node.parentElement.dataset.route, node.textContent, ink.right, button.right]] : [];
+  }));
+  for (const [locale, theme, scale] of [["zh-CN","light",1],["en","dark",1.25],["zh-TW","light",1.5]]) {
+    const identity = {...fixture.identity,usage:{...fixture.identity.usage,totalTokens:18_579_001,contextTokens:275890},
+      quota:{...fixture.identity.quota,windows:windows.map(item => ({...item,usedPercent:0}))},
+      activity:{...fixture.identity.activity,speed:{...fixture.identity.activity.speed,tokensPerSecond:1234.5}}};
+    const prefs = {...fixture.preferences,locale,theme};
+    for (const [mode,width] of [["complete",338],["compact",218]]) {
+      const rail = await open("bar",width,24,"context",{identity,preferences:prefs,barMode:mode},scale);
+      const bounds = () => rail.locator(".ccv-topbar button[data-route]").evaluateAll(controls =>
+        controls.map(button => {
+          const icon = button.querySelector("svg");
+          return [button.dataset.route,button.offsetLeft,button.offsetWidth,icon.getBoundingClientRect().x];
+        }));
+      const initial = await bounds();
+      assert.deepEqual(await clipped(rail),[],`${locale} ${mode} clipped a full-length metric`);
+      await rail.evaluate(() => {
+        const bindingGeneration = window.fixtureState.identity.bindingGeneration + 1;
+        window.fixtureState.identity = {status:"unknown",reason:"identity-verification-pending",bindingGeneration};
+      });
+      await rail.locator('[data-connection="identifying"]').waitFor();
+      assert.deepEqual(await bounds(),initial,`${locale} ${mode} shifted controls during identification`);
+      assert.deepEqual(await clipped(rail),[]);
+      await rail.evaluate(value => {
+        window.fixtureState.identity = {...value,status:"pinned",bindingGeneration:window.fixtureState.identity.bindingGeneration};
+      },identity);
+      await rail.locator('.ccv-rail-unpin').waitFor();
+      assert.deepEqual(await clipped(rail),[],`${locale} ${mode} clipped a pinned metric`);
+      assert.equal(await rail.locator('button[data-route]:visible').count(), mode === 'complete' ? 8 : 3);
+      await rail.evaluate(() => {
+        for (const period of window.fixtureState.identity.quota.windows) period.resetsAt = 1;
+      });
+      await rail.locator('[data-route="quota"][data-level="historical"]').waitFor();
+      assert.deepEqual(await clipped(rail),[],`${locale} ${mode} clipped the expired quota label`);
+      await rail.context().close();
+    }
+  }
+  pass("steady-rail","完整与紧凑顶栏在识别、绑定及固定时完整显示长读数，状态切换保持按钮位置");
   await called(bar,"gate_navigate","quota");
   await quota.focus();
   await quota.press("Enter");
@@ -122,6 +164,14 @@ try {
   await bar.locator('button[data-route="speed"]').click();
   await called(bar,"gate_navigate","speed");
   pass("top-actions","额度同一路由的鼠标、Enter、Space。速度直达及三指标右键不换主题");
+  await bar.evaluate(() => {
+    const {identity} = window.fixtureState;
+    Object.assign(identity.usage,{contextTokens:76_000,contextWindow:100_000,totalTokens:18_578_321});
+    identity.activity.speed.tokensPerSecond = 13.5;
+    identity.quota.windows[0].usedPercent = 40;
+  });
+  await bar.locator('[data-route="tokens"] .ccv-rail-reading').filter({hasText:"18.6M"}).waitFor();
+  await bar.mouse.move(0,0);
   await shot(bar,"01-顶栏.png");
   for (const [mode,width] of [["compact",218],["entry",42],["hidden",338]]) {
     const narrow = await open("bar",width,36,"context",{barMode:mode});
@@ -132,12 +182,65 @@ try {
   }
   pass("top-modes","完整、精简、隐藏与保留窄窗入口");
 
-  const orb = await open("orb",144,144);
+  const orb = await open("orb",208,208);
   await orb.locator(".ccv-orbit-center").click();
   await orb.locator('.ccv-orbit-center[aria-expanded="true"]').waitFor();
   assert.equal(await orb.locator(".ccv-orbit-petal").count(),6);
-  const first = orb.locator(".ccv-orbit-petal").first();
-  await first.focus();
+  const caption = orb.locator(".ccv-orbit-tag");
+  const cliPetal = orb.locator('.ccv-orbit-petal[data-route="cli"]');
+  await orb.mouse.move(1,1);
+  await cliPetal.dispatchEvent("pointerenter");
+  await caption.waitFor();
+  await orb.evaluate(() => { window.fixtureState.expanded = false; });
+  await orb.locator('.ccv-orbit-center[aria-expanded="false"]').waitFor();
+  await caption.waitFor({state:"hidden"});
+  assert.equal(await orb.evaluate(() => window.calls.findLast(([name]) => name === "gate_orb_label")?.[1].bounds), null);
+  await orb.evaluate(() => { window.fixtureState.expanded = true; });
+  await orb.locator('.ccv-orbit-center[aria-expanded="true"]').waitFor();
+  assert.equal(await caption.isVisible(), false, "forced collapse must forget a previous petal");
+  await cliPetal.hover();
+  await caption.waitFor();
+  assert.equal(await caption.getAttribute("data-route"), "cli");
+  await orb.mouse.move(1,1);
+  for (const dpi of [120,144]) {
+    const scaled = await open("orb",208,208,"context",{expanded:true,dpi},dpi/96);
+    await scaled.locator('.ccv-orbit-petal[data-route="cli"]').hover();
+    assert.ok(await scaled.evaluate(() => {
+      const tag = document.querySelector(".ccv-orbit-tag");
+      const b = tag.getBoundingClientRect();
+      const expected = [Math.floor(b.left),Math.floor(b.top),Math.ceil(b.right),Math.ceil(b.bottom)];
+      const actual = window.calls.findLast(([name]) => name === "gate_orb_label")?.[1].bounds;
+      return !tag.hidden && expected.every((edge,i) => edge === actual?.[i] && edge >= 0 && edge <= 208);
+    }), `orb caption and native logical coordinates agree at ${dpi} DPI`);
+    await scaled.context().close();
+  }
+  for (const [locale, theme] of [["en","light"],["zh-TW","dark"],["zh-CN","light"]]) {
+    await orb.evaluate(({locale,theme}) => Object.assign(window.fixtureState.preferences,{locale,theme}), {locale,theme});
+    await orb.waitForFunction(locale => document.documentElement.lang === locale,locale);
+    for (let index = 0; index < 6; index++) {
+      const button = orb.locator(".ccv-orbit-petal").nth(index);
+      if (index % 2) await button.hover(); else await button.focus();
+      const placement = await button.evaluate(button => {
+        const tag = document.querySelector(".ccv-orbit-tag");
+        const box = tag.getBoundingClientRect();
+        const center = document.querySelector(".ccv-orbit-center").getBoundingClientRect();
+        const petal = button.getBoundingClientRect();
+        const mid = (rect,axis) => axis === "x" ? rect.x+rect.width/2 : rect.y+rect.height/2;
+        const dx = mid(petal,"x")-mid(center,"x"), dy = mid(petal,"y")-mid(center,"y");
+        const outward = (mid(box,"x")-mid(petal,"x"))*dx + (mid(box,"y")-mid(petal,"y"))*dy;
+        const clear = [...document.querySelectorAll(".ccv-orbit button")].every(other => {
+          const b = other.getBoundingClientRect();
+          return box.right+3 <= b.left || b.right+3 <= box.left || box.bottom+3 <= b.top || b.bottom+3 <= box.top;
+        });
+        return !tag.hidden && box.width > 0 && box.left >= 0 && box.top >= 0 &&
+          box.right <= innerWidth && box.bottom <= innerHeight && tag.scrollWidth <= tag.clientWidth &&
+          outward > 0 && clear && button.getAttribute("aria-label").startsWith(tag.textContent);
+      });
+      assert.ok(placement,`orb label outside petal: ${locale} ${index}`);
+    }
+    await orb.mouse.move(1,1);
+  }
+  await orb.locator('.ccv-orbit-petal[data-route="cli"]').hover();
   await shot(orb,"02-六瓣圆球.png");
   await orb.keyboard.press("Escape");
   await orb.locator('.ccv-orbit-center[aria-expanded="false"]').waitFor();
@@ -226,6 +329,21 @@ try {
   assert.match(await peer.locator(".m2-context-reading").textContent(), /60,000/);
   assert.equal(await peer.locator('.m2-state.live').count(),1);
   pass("separate-frames","两个渲染窗口各自刷新和失效，彼此的会话读数保持独立");
+
+  const deliveryOrder = await peer.evaluate(() => {
+    const reading = () => document.querySelector(".m2-context-reading")?.textContent ?? "";
+    const invalidate = generation => window.dispatchEvent(new CustomEvent("ccv-binding-invalidated", {detail:generation}));
+    const current = window.fixtureState.identity.bindingGeneration;
+    const before = reading();
+    invalidate(current);
+    const afterLateNotice = reading();
+    invalidate(current + 1);
+    return {before, afterLateNotice, afterSwitch:reading()};
+  });
+  assert.match(deliveryOrder.before, /60,000/);
+  assert.equal(deliveryOrder.afterLateNotice, deliveryOrder.before);
+  assert.doesNotMatch(deliveryOrder.afterSwitch, /60,000/);
+  pass("binding-delivery-order","同一次识别的迟到通知保留已核对读数，切到新对话时立即撤下旧读数");
 
   const quotaPanel = await open("panel",484,648,"quota");
   await quotaPanel.evaluate(() => {

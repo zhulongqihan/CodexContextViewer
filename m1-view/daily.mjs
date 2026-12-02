@@ -110,7 +110,8 @@ if (config.surface === "bar") controller = surfaces.createBar(root, api);
 if (config.surface === "orb") controller = surfaces.createOrb(root, api);
 preference.addEventListener("change", theme);
 window.addEventListener("ccv-binding-invalidated", event => {
-  if (typeof event.detail !== "number" || event.detail < minimum) return;
+  // A verified snapshot can cross the native notification for the same generation.
+  if (typeof event.detail !== "number" || event.detail <= minimum) return;
   minimum = event.detail;
   revision++;
   snapshot = { ...snapshot, identity: { status: "unknown", reason: "identity-verification-pending", bindingGeneration: minimum } };

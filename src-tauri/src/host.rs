@@ -381,9 +381,25 @@ struct Events {
 
 thread_local! { static EVENTS: RefCell<Events> = RefCell::new(Events::default()); }
 
+fn identity_change_event(kind: u32, object: i32) -> bool {
+    // Moving the viewport or the caret alone is not a navigation signal.
+    // The visible window keeps its normal two-sample identity probes.
+    object != OBJID_CARET && matches!(kind, EVENT_OBJECT_FOCUS | EVENT_OBJECT_NAMECHANGE)
+}
+
+#[cfg(test)]
+#[test]
+fn scrolling_and_caret_events_do_not_clear_the_chat_on_each_frame() {
+    let cleared = (0..60).filter(|_| identity_change_event(EVENT_OBJECT_CONTENTSCROLLED, OBJID_CLIENT)).count();
+    assert_eq!(cleared, 0, "scroll-only frames that clear the chat");
+    assert!(!identity_change_event(EVENT_OBJECT_NAMECHANGE, OBJID_CARET));
+    assert!(identity_change_event(EVENT_OBJECT_FOCUS, OBJID_CLIENT));
+    assert!(identity_change_event(EVENT_OBJECT_NAMECHANGE, OBJID_WINDOW));
+}
+
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, kind: u32, window: HWND, object: i32,
     child: i32, _: u32, _: u32) {
-    let content = matches!(kind, EVENT_OBJECT_FOCUS | EVENT_OBJECT_NAMECHANGE | EVENT_OBJECT_CONTENTSCROLLED);
+    let content = identity_change_event(kind, object);
     if content || matches!(kind, EVENT_SYSTEM_FOREGROUND | EVENT_SYSTEM_DESKTOPSWITCH | EVENT_SYSTEM_MOVESIZESTART
         | EVENT_SYSTEM_MOVESIZEEND | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND)
         || (!window.is_null() && object == OBJID_WINDOW && child == CHILDID_SELF as i32)
@@ -429,7 +445,6 @@ impl Watcher {
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS),
                 (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
-                (EVENT_OBJECT_CONTENTSCROLLED, EVENT_OBJECT_CONTENTSCROLLED),
             ];
             if daily { ranges.push((EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND)); }
             let hooks: Vec<_> = ranges.into_iter().map(|(first, last)| SetWinEventHook(first, last, null_mut(), Some(win_event),
