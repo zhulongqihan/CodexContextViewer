@@ -2,7 +2,7 @@ import { createReleaseSettings } from './m4-settings.mjs';
 import { releaseLabel } from './m4-labels.mjs';
 import { connectionStatus, createQuickMatch, matchLabel } from './connection.mjs';
 import { quotaHistory, quotaWindows } from './quotas.mjs';
-import { patchChildren, rememberSurfaceView } from './live-dom.mjs';
+import { patchChildren, rememberSurfaceView, surfaceVisible } from './live-dom.mjs';
 import { compactTokens, precisionReading, usdReading } from './readings.mjs';
 
 const TAB_ROUTES = ['context', 'quota', 'tokens', 'speed'];
@@ -292,8 +292,17 @@ export function createPanel(root, api) {
   const ledger = () => snapshot.ledger ?? activity();
   const ledgerReady = () => ready() || Array.isArray(snapshot.ledger?.requests);
   const realQuota = () => ready() ? host().quota ?? {} : {};
-  const connection = () => connectionStatus(snapshot, locale());
-  const matching = createQuickMatch(api.invoke, () => paint());
+  const matching = createQuickMatch(api.invoke, () => {
+    if (surfaceVisible(root.ownerDocument)) paint();
+  });
+  const connection = () => {
+    const state = connectionStatus(snapshot, locale());
+    if (matching.phase(snapshot,state.key) === 'choose') {
+      const result = matching.result(locale(),state.key === 'identifying');
+      state.label = state.key === 'identifying' ? result : `${result} · ${state.label}`;
+    }
+    return state;
+  };
   const title = name => escape(t(name));
   const selectOptions = (choices, selected) => choices.map(([value, label]) => `<option value="${escape(value)}"${selected === value ? ' selected' : ''}>${escape(label)}</option>`).join('');
   const choiceKeys = choices => choices.map(key => [key, t(key)]);

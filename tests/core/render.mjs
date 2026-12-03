@@ -63,9 +63,13 @@ async function open(surface, width, height, route="context", overrides={}, devic
     };
     window.CCV_PREVIEW = {invoke: async (command, payload) => {
       window.calls.push([command,payload]);
-      if (command === "gate_snapshot") return structuredClone(state);
+      if (command === "gate_snapshot") {
+        if (state.holdSnapshots) await new Promise(resolve => { window.releaseSnapshot = resolve; });
+        return structuredClone(state);
+      }
       if (command === "gate_quick_match") {
         if (payload.expectedGeneration !== state.identity.bindingGeneration) throw new Error("stale-window");
+        if (state.quickError) throw new Error(state.quickError);
         const next = payload.expectedGeneration + 1;
         state.identity = {status:"unknown",reason:"identity-verification-pending",bindingGeneration:next};
         if (state.deferQuickReply) await new Promise(resolve => { window.releaseMatchReply = resolve; });
@@ -114,18 +118,40 @@ try {
   const unrecognized = {status:"unknown",reason:"no-match",bindingGeneration:11};
   const quickBar = await open("bar",338,24,"context",{identity:unrecognized});
   const match = quickBar.locator('button[data-route="context"]');
+  const manual = quickBar.locator('[data-action="choose-chat"]');
   await quickBar.locator('[data-connection="unmatched"]').waitFor();
+  assert.deepEqual(await quickBar.locator('button:visible').evaluateAll(items=>items.map(item=>item.dataset.action ?? item.dataset.route)),['context','choose-chat','more']);
+  assert.doesNotMatch(await quickBar.locator('#surface').innerText(),/—/);
+  assert.equal(await manual.innerText(),'选择会话');
+  await shot(quickBar,'01a-顶栏等待确认.png');
   assert.equal(await match.locator('.ccv-rail-reading').innerText(),"快速匹配");
   assert.match(await match.getAttribute("aria-label"),/当前消息/);
   await match.focus();
+  await match.evaluate(button=>{
+    button.addEventListener('click',()=>{window.beganFeedback=performance.now();},{once:true,capture:true});
+    const observer=new MutationObserver(()=>{
+      if(button.getAttribute('aria-busy')!=='true') return;
+      window.feedbackMs=performance.now()-window.beganFeedback;
+      observer.disconnect();
+    });
+    observer.observe(button,{attributes:true,attributeFilter:['aria-busy']});
+  });
   await match.press("Enter");
   await match.press("Space");
   await called(quickBar,"gate_quick_match");
   assert.equal(await quickBar.evaluate(()=>window.calls.filter(([key])=>key==='gate_quick_match').length),1);
   assert.equal(await match.getAttribute('aria-busy'),'true');
+  const feedbackMs=await quickBar.evaluate(()=>Math.ceil(window.feedbackMs));
+  assert.ok(feedbackMs<150,`click feedback took ${feedbackMs} ms`);
   assert.equal(await quickBar.evaluate(()=>window.calls.some(([key])=>['gate_refresh','gate_navigate','gate_paste_link','gate_pin'].includes(key))),false);
-  await quickBar.evaluate(()=>{window.fixtureState.identity.reason="no-match";});
-  await quickBar.getByRole('button',{name:/选择会话/}).filter({has:quickBar.locator('.ccv-context-symbol')}).click();
+  await quickBar.evaluate(()=>{window.fixtureState.identity.reason="uia-insufficient-visible-fragments";});
+  await quickBar.locator('[data-match-action="choose"]').waitFor();
+  assert.equal(await quickBar.getByRole('status').innerText(),'文字不足');
+  await quickBar.evaluate(()=>{window.fixtureState.identity.reason='identity-verification-pending';});
+  await quickBar.locator('[data-connection="identifying"]').waitFor();
+  assert.equal(await quickBar.getByRole('status').innerText(),'文字不足');
+  await shot(quickBar,'01d-顶栏文字不足.png');
+  await manual.click();
   await called(quickBar,'gate_navigate','choose-chat');
   await quickBar.evaluate(()=>{window.fixtureState.identity={status:"unknown",reason:"no-match",bindingGeneration:19};});
   await quickBar.waitForFunction(()=>document.querySelector('[data-route="context"] .ccv-rail-reading').textContent==='快速匹配');
@@ -147,10 +173,41 @@ try {
   });
   await quickBar.locator('[data-match-action="start"]').waitFor();
   await quickBar.evaluate(()=>{window.releaseMatchReply(); window.fixtureState.deferQuickReply=false;});
+  await quickBar.evaluate(()=>{
+    window.fixtureState.holdSnapshots=true;
+    window.fixtureState.deferQuickReply=true;
+    window.fixtureState.hostGeneration=8;
+    window.matchStarted=performance.now();
+  });
   await match.click();
+  await quickBar.waitForFunction(()=>typeof window.releaseSnapshot==='function');
+  await quickBar.evaluate(()=>{
+    const state=window.fixtureState;
+    for(let generation=35;generation<=39;generation++){
+      state.identity={status:'unknown',reason:'identity-verification-pending',bindingGeneration:generation};
+      window.dispatchEvent(new CustomEvent('ccv-binding-invalidated',{detail:generation}));
+    }
+  });
+  assert.equal(await match.getAttribute('aria-busy'),'true','fresh binding generations must retain an outstanding foreground attempt');
+  assert.equal(await manual.isVisible(),true,'manual selection must be usable while matching');
   await quickBar.locator('[data-match-action="choose"]').waitFor();
+  const elapsed=await quickBar.evaluate(()=>Math.round(performance.now()-window.matchStarted));
+  assert.ok(elapsed<4100,`manual fallback took ${elapsed} ms with no snapshots`);
+  assert.match(await quickBar.locator('[role="status"]').innerText(),/未能确认/);
+  await shot(quickBar,'01b-顶栏未能确认.png');
   assert.equal(await quickBar.evaluate(()=>window.calls.filter(([key,arg])=>key==='gate_navigate' && arg.route==='choose-chat').length),1);
+  await quickBar.evaluate(()=>{window.releaseMatchReply();});
+  await quickBar.locator('[data-match-action="choose"]').waitFor();
+  await manual.click();
+  assert.equal(await quickBar.evaluate(()=>window.calls.filter(([key,arg])=>key==='gate_navigate' && arg.route==='choose-chat').length),2);
   await quickBar.context().close();
+  const narrowRecovery=await open('bar',218,24,'context',{identity:unrecognized,barMode:'compact',quickError:'viewer-not-active',
+    preferences:{...fixture.preferences,locale:'en',theme:'dark'}},1.25);
+  await narrowRecovery.getByRole('button',{name:/Match now/}).click();
+  await narrowRecovery.getByRole('status').filter({hasText:'Return to chat'}).waitFor();
+  await narrowRecovery.getByRole('button',{name:'Choose chat'}).click();
+  await called(narrowRecovery,'gate_navigate','choose-chat');
+  await narrowRecovery.context().close();
   const quickPanel = await open("panel",484,552,"context",{identity:unrecognized});
   await quickPanel.getByRole('button',{name:'快速匹配',exact:true}).click();
   await called(quickPanel,'gate_quick_match');
@@ -163,7 +220,7 @@ try {
   assert.equal(await quickPanel.locator('#m2-deep-link').evaluate(el=>document.activeElement===el),true);
   assert.equal(await quickPanel.evaluate(()=>window.calls.some(([key])=>key==='gate_paste_link')),false);
   await quickPanel.context().close();
-  pass("quick-match","顶栏按当前窗口核对一次，未确认可就地选会话，切换窗口与识别成功后恢复对应入口");
+  pass("quick-match",`点击后 ${feedbackMs} ms 呈现核对状态。窗口连续五次变更、快照和回执同时停顿时，${elapsed} ms 后结束等待。全程可直接选会话`);
   const bar = await open("bar",338,24);
   const quota = bar.locator('button[data-route="quota"]');
   await quota.click();
@@ -196,19 +253,40 @@ try {
         window.fixtureState.identity = {status:"unknown",reason:"identity-verification-pending",bindingGeneration};
       });
       await rail.locator('[data-connection="identifying"]').waitFor();
-      assert.deepEqual(await bounds(),initial,`${locale} ${mode} shifted controls during identification`);
+      const identifying = await bounds();
+      assert.deepEqual(identifying.at(-1),initial.at(-1),`${locale} ${mode} shifted More during identification`);
+      const chooseBounds = await rail.locator('[data-action="choose-chat"]').boundingBox();
+      assert.ok(chooseBounds?.width >= 44);
+      const actionGap=await rail.locator('.ccv-topbar').evaluate(node=>{
+        const ink=el=>{const range=document.createRange();range.selectNodeContents(el);return range.getBoundingClientRect();};
+        return ink(node.querySelector('[data-action="choose-chat"]')).left - ink(node.querySelector('[data-route="context"] .ccv-rail-reading')).right;
+      });
+      assert.ok(actionGap >= 6,`${locale} ${mode} needs breathing room between actions (${actionGap}px)`);
+      const statusFits=()=>rail.locator('.ccv-rail-status').evaluate(node=>{
+        const ink=document.createRange();
+        ink.selectNodeContents(node);
+        return ink.getBoundingClientRect().right <= node.getBoundingClientRect().right + 0.5;
+      });
       assert.deepEqual(await clipped(rail),[]);
-      for (const [reason,state] of [["no-match","unmatched"],["viewport-slice-unproven","insufficient"],["uia-chat-viewport-unproven","viewport"]]) {
+      for (const [reason,state] of [["no-match","unmatched"],["ambiguous","ambiguous"],["uia-timeout","timeout"],["viewport-slice-unproven","insufficient"],["uia-chat-viewport-unproven","viewport"]]) {
         await rail.evaluate(value => { window.fixtureState.identity.reason = value; }, reason);
         await rail.locator(`[data-connection="${state}"]`).waitFor();
+        assert.deepEqual(await bounds(),identifying,`${locale} ${mode} shifted controls when only the identification reason changed`);
+        assert.deepEqual(await rail.locator('[data-action="choose-chat"]').boundingBox(),chooseBounds);
+        assert.equal(await statusFits(),true,`${locale} ${mode} ${state} identification reason overflows`);
         assert.deepEqual(await clipped(rail),[],`${locale} ${mode} clipped the identification result`);
       }
+      if(mode==='compact' && locale==='en') await shot(rail,'01c-紧凑顶栏深色英文.png');
+      await rail.evaluate(value=>{window.fixtureState.identity={...value,bindingGeneration:window.fixtureState.identity.bindingGeneration};},identity);
+      await rail.locator('[data-connection="bound"]').waitFor();
+      assert.deepEqual(await bounds(),initial,`${locale} ${mode} displaced metrics after a chat switch`);
       await rail.evaluate(value => {
         window.fixtureState.identity = {...value,status:"pinned",bindingGeneration:window.fixtureState.identity.bindingGeneration};
       },identity);
       await rail.locator('.ccv-rail-unpin').waitFor();
       assert.deepEqual(await clipped(rail),[],`${locale} ${mode} clipped a pinned metric`);
-      assert.equal(await rail.locator('button[data-route]:visible').count(), mode === 'complete' ? 8 : 3);
+      assert.deepEqual(await rail.locator('button[data-route]:visible').evaluateAll(items=>items.map(item=>item.dataset.route)),
+        mode === 'complete' ? ['quota','context','speed','tokens','more'] : ['quota','context','more']);
       await rail.evaluate(() => {
         for (const period of window.fixtureState.identity.quota.windows) period.resetsAt = 1;
       });
@@ -493,6 +571,11 @@ try {
   const menu = await open("panel",282,402,"more",{preferences:{...fixture.preferences,orbVisible:false}});
   await menu.getByRole("button",{name:"显示悬浮圆球"}).click();
   await menu.waitForFunction(()=>window.fixtureState.preferences.orbVisible===true);
+  for (const route of ['requests','cli','settings']) {
+    await menu.locator(`.ccv-quick-menu button[data-route="${route}"]`).click();
+    await called(menu,'gate_navigate',route);
+    await menu.evaluate(()=>{window.fixtureState.route='more';});
+  }
   const settings = await open("panel",484,648,"settings",{preferences:{...fixture.preferences,orbVisible:false}});
   await settings.locator('[data-m4-change="orbVisible"],input[name="orbVisible"]').check();
   await settings.waitForFunction(() => window.fixtureState.preferences.orbVisible === true);

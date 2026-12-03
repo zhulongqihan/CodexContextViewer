@@ -41,7 +41,7 @@ struct UiaClient {
     ComPtr<IUIAutomationTreeWalker> documents;
     ComPtr<IUIAutomationTreeWalker> scope;
     ComPtr<IUIAutomationCacheRequest> hitCache;
-    ComPtr<IUIAutomationCondition> mainRole, visibleText;
+    ComPtr<IUIAutomationCondition> mainRole, visibleText, visibleDocument;
 
     bool Ensure() {
         if (api) return true;
@@ -72,13 +72,16 @@ struct UiaClient {
 
         ready.mainRole = role(L"main");
         auto textType = control(UIA_TextControlTypeId);
+        auto hyperlink = control(UIA_HyperlinkControlTypeId);
+        ComPtr<IUIAutomationCondition> textOrLink;
         VARIANT visible{};
         visible.vt = VT_BOOL;
         visible.boolVal = VARIANT_FALSE;
         ComPtr<IUIAutomationCondition> onscreen;
-        if (!ready.mainRole || !textType ||
+        if (!ready.mainRole || !textType || !hyperlink ||
+            FAILED(ready.api->CreateOrCondition(textType.Get(), hyperlink.Get(), &textOrLink)) ||
             FAILED(ready.api->CreatePropertyCondition(UIA_IsOffscreenPropertyId, visible, &onscreen)) ||
-            FAILED(ready.api->CreateAndCondition(textType.Get(), onscreen.Get(), &ready.visibleText))) return false;
+            FAILED(ready.api->CreateAndCondition(textOrLink.Get(), onscreen.Get(), &ready.visibleText))) return false;
         auto documentCondition = control(UIA_DocumentControlTypeId);
         const std::array<ComPtr<IUIAutomationCondition>, 12> scopeBoundaries{
             ready.mainRole,
@@ -90,6 +93,7 @@ struct UiaClient {
         std::transform(scopeBoundaries.begin(), scopeBoundaries.end(), raw.begin(), [](const auto& entry) { return entry.Get(); });
         ComPtr<IUIAutomationCondition> scopeCondition;
         if (!documentCondition || std::find(raw.begin(), raw.end(), nullptr) != raw.end() ||
+            FAILED(ready.api->CreateAndCondition(documentCondition.Get(), onscreen.Get(), &ready.visibleDocument)) ||
             FAILED(ready.api->CreateOrConditionFromNativeArray(raw.data(), static_cast<int>(raw.size()), &scopeCondition)) ||
             FAILED(ready.api->CreateTreeWalker(documentCondition.Get(), &ready.documents)) ||
             FAILED(ready.api->CreateTreeWalker(scopeCondition.Get(), &ready.scope)) ||
@@ -147,6 +151,27 @@ ComPtr<IUIAutomationElement> WidgetDocument(UiaClient& uia, HWND widget) {
     return child;
 }
 
+// Some host windows expose the Chromium document directly through their root
+// UIA provider, without a visible renderer child HWND. Scope the lookup to the
+// verified host. Collecting text still requires a visible, unobstructed range.
+Result FindHostDocument(UiaClient& uia, HWND host, DWORD pid, ComPtr<IUIAutomationElement>& document) {
+    ComPtr<IUIAutomationElement> root;
+    if (FAILED(uia.api->ElementFromHandle(host, &root)) || !root) return ProviderFailed;
+    int process = 0;
+    BOOL offscreen = TRUE;
+    if (FAILED(root->get_CurrentProcessId(&process)) || static_cast<DWORD>(process) != pid ||
+        FAILED(root->get_CurrentIsOffscreen(&offscreen)) || offscreen) return ViewportUnproven;
+    ComPtr<IUIAutomationElementArray> documents;
+    int count = 0;
+    if (FAILED(root->FindAll(TreeScope_Subtree, uia.visibleDocument.Get(), &documents)) || !documents ||
+        FAILED(documents->get_Length(&count))) return ProviderFailed;
+    if (count > 1) return ViewportUnproven;
+    if (count == 0) return Ok;
+    if (FAILED(documents->GetElement(0, &document)) || !document ||
+        FAILED(document->get_CurrentProcessId(&process)) || static_cast<DWORD>(process) != pid) return ViewportUnproven;
+    return Ok;
+}
+
 bool IsPointInWindow(HWND host, POINT point) {
     return GetAncestor(WindowFromPoint(point), GA_ROOT) == host;
 }
@@ -155,6 +180,11 @@ bool Contains(RECT box, POINT point) {
     return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
 }
 
+bool SubstantiveProse(const std::wstring& text, bool includesTextLeaf) {
+    return includesTextLeaf && std::count_if(text.begin(), text.end(), [](wchar_t ch) {
+        return !iswspace(ch);
+    }) >= MinSubstantiveUnits;
+}
 bool AdjacentInlineBoxes(RECT a, RECT b) {
     const LONG overlap = (std::min)(a.bottom, b.bottom) - (std::max)(a.top, b.top);
     return overlap > 0 && overlap * 4 >= (std::max)(a.bottom-a.top, b.bottom-b.top) * 3 &&
@@ -311,6 +341,13 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
     EnumChildWindows(host, CollectWidget, reinterpret_cast<LPARAM>(&widgets));
     if (widgets.count > 1) return ViewportUnproven;
     auto rendererDoc = WidgetDocument(uia, widgets.widget);
+    if (!rendererDoc) {
+        const auto status = FindHostDocument(uia, host, pid, rendererDoc);
+        if (status == ViewportUnproven) return status;
+        // A provider without a document query can still prove a main region
+        // from unobstructed points through the existing screen path below.
+        if (GetTickCount64() >= deadline) return BudgetExceeded;
+    }
 
     ComPtr<IUIAutomationElement> main, document;
     ComPtr<IUIAutomationTextPattern> pattern;
@@ -374,13 +411,25 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
     struct LeafCandidate { LONG width; int order; POINT point; ComPtr<IUIAutomationElement> element; RECT box; };
     std::vector<LeafCandidate> positioned;
     if (totalLeaves > 0 && totalLeaves <= 512) {
+        ComPtr<IUIAutomationTreeWalker> controls;
+        int skippedLinkContainers = 0;
         for (int i = 0; i < totalLeaves; ++i) {
+            if (GetTickCount64() >= deadline) return BudgetExceeded;
             ComPtr<IUIAutomationElement> element;
             RECT box{};
             POINT point{};
-            if (SUCCEEDED(leaves->GetElement(i, &element)) && element &&
-                SUCCEEDED(element->get_CachedBoundingRectangle(&box)) && LeafSamplePoint(box, viewport, point))
-                positioned.push_back({box.right - box.left, i, point, std::move(element), box});
+            CONTROLTYPEID type = 0;
+            if (FAILED(leaves->GetElement(i, &element)) || !element || FAILED(element->get_CachedControlType(&type)) ||
+                FAILED(element->get_CachedBoundingRectangle(&box)) || !LeafSamplePoint(box, viewport, point)) continue;
+            if (type == UIA_HyperlinkControlTypeId) {
+                // Chromium exposes some inline labels as a hyperlink leaf. A
+                // container is redundant with its children and can overlap them.
+                ComPtr<IUIAutomationElement> child;
+                if (!controls && FAILED(uia.api->get_ControlViewWalker(&controls))) continue;
+                if (FAILED(controls->GetFirstChildElement(element.Get(), &child))) continue;
+                if (child) { ++skippedLinkContainers; continue; }
+            }
+            positioned.push_back({box.right - box.left, i - skippedLinkContainers, point, std::move(element), box});
         }
         // Prefer substantial text over the many inline labels of a rendered table.
         // Restore provider order before extracting any ranges.
@@ -413,8 +462,9 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
         RECT previousBox{};
         int previousOrder = -2;
         bool pendingLine = false;
+        bool pendingProse = false;
         auto flush = [&]() {
-            if (std::count_if(pendingText.begin(), pendingText.end(), [](wchar_t ch) { return !iswspace(ch); }) >= MinSubstantiveUnits) {
+            if (SubstantiveProse(pendingText, pendingProse)) {
                 if (count == 0) firstLeaf = pendingLeaf;
                 store(pendingText, pendingLine);
                 ++stats[6];
@@ -433,7 +483,8 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
                 !IsVisibleHit(top.Get(), pid, point)) continue;
             if (!hit) hit = top;
             CONTROLTYPEID hitType = 0;
-            if (FAILED(hit->get_CachedControlType(&hitType)) || hitType != UIA_TextControlTypeId ||
+            if (FAILED(hit->get_CachedControlType(&hitType)) ||
+                (hitType != UIA_TextControlTypeId && !(candidates && hitType == UIA_HyperlinkControlTypeId)) ||
                 !IsVisibleHit(hit.Get(), pid, point)) continue;
             ++stats[1];
             ComPtr<IUIAutomationElement> hitMain;
@@ -478,6 +529,10 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
             if (!selected) continue;
             ++stats[5];
             const bool wholeLeaf = candidates && selected.Get() == leaf.Get();
+            // A link contributes only its complete verified text range, joined
+            // with ordinary prose. Never use its name, URL or a lone link.
+            const bool prose = hitType == UIA_TextControlTypeId;
+            if (!prose && !wholeLeaf) continue;
             auto piece = Text(selected.Get(), wholeLeaf);
             if (piece.empty()) continue;
             int order = -1;
@@ -493,12 +548,14 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
             if (wholeLeaf && order == 0 && previousOrder + 1 == positioned[i].order &&
                 AdjacentInlineBoxes(previousBox, positioned[i].box) && pendingText.size() + piece.size() <= MaxUnits) {
                 pendingText += piece;
+                pendingProse = pendingProse || prose;
                 pendingLine = false;
                 pendingLeaf.Reset();
             } else {
                 flush();
                 if (count == TargetParts) break;
                 pendingText = std::move(piece);
+                pendingProse = prose;
                 pendingLine = line;
                 pendingLeaf = leaf;
             }

@@ -85,7 +85,7 @@ const live = {...identity, activity:{inflight:[{phase:"streaming",startedAt:samp
 assert.deepEqual(orbRunModel({identity:live},"en",now), {short:"Live",detail:"Streaming · 20 tok/s"});
 assert.equal(readingModel({identity:live}).context.value, "95%");
 
-assert.deepEqual(barRoutes("complete"), ["quota", "context", "speed", "tokens", "requests", "cli", "settings", "more"]);
+assert.deepEqual(barRoutes("complete"), ["quota", "context", "speed", "tokens", "more"]);
 assert.deepEqual(barRoutes("compact"), ["quota", "context", "more"]);
 assert.deepEqual(barRoutes("entry"), ["more"]);
 assert.deepEqual(barRoutes("hidden"), []);

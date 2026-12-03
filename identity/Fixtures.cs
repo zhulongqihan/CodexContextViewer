@@ -132,6 +132,18 @@ namespace ContextViewer.Identity
             cases["viewport-link-and-inline-markup-are-projected"] = new FingerprintIndex(1, true, new[] {
                 Thread(A, Msg(P + " [reference map](https://example.test/a)\n\n- `" + Q + "`")) })
                 .Match(Viewport(P + " reference map", Q)).threadId == A;
+            const string linkSentence = "资料更新后可以查看交接记录中的归档说明，再根据下一班次安排复查。";
+            const string linkLabel = "交接记录中的归档说明";
+            string fileSource = linkSentence.Replace(linkLabel, "[" + linkLabel + "](<docs/shift notes/guide.md>)");
+            string threadSource = linkSentence.Replace(linkLabel, "[" + linkLabel + "](codex://review?item=sample)");
+            var fileLinks = new FingerprintIndex(1, true, new[] { Thread(A, Msg(fileSource + "\n" + Q)) });
+            cases["viewport-file-link-label-in-rendered-chinese-sentence"] = fileLinks.Match(Viewport(linkSentence, Q)).threadId == A;
+            cases["viewport-file-link-still-requires-visible-order"] = fileLinks.Match(Viewport(Q, linkSentence)).status == "unknown";
+            var sharedLinkLabels = new FingerprintIndex(1, true, new[] {
+                Thread(A, Msg(fileSource + "\n" + Q)), Thread(B, Msg(threadSource + "\n" + Q))
+            });
+            cases["viewport-link-destination-cannot-disambiguate-identical-body"] =
+                sharedLinkLabels.Match(Viewport(linkSentence, Q)).candidateCount == 2;
             cases["viewport-normalized-role-free-collision-closes-binding"] = new FingerprintIndex(1, true, new[] {
                 Thread(A, Msg(P + "\n\n" + Q)), Thread(B, Msg("**" + P + "**\n\n> " + Q, 0, "user")) })
                 .Match(Viewport(P, Q)).candidateCount == 2;

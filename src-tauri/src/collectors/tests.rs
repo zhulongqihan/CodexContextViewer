@@ -665,6 +665,43 @@ fn live_recent_pool_ignores_incomplete_history_and_prioritizes_newest() {
 }
 
 #[test]
+fn live_fingerprints_include_the_first_reply_and_the_middle_of_long_replies() {
+    use serde_json::json;
+    let fixture = Fixture::new("visible-long-replies");
+    let user = |text: &str| json_line(json!({"type":"response_item","payload":{
+        "type":"message","role":"user","content":[{"type":"input_text","text":text}]}}));
+    let prompt = "A synthetic introductory requirement. ".repeat(230);
+    let reply = "第一次回复里，这句可见的说明应该能让查看器认出聊天。";
+    let middle = "这是长回复中间一段独有的说明，前后都是不同的段落。";
+    let long = format!("{}\n{middle}\n{}", "一份合成报告的前半段。\n".repeat(580), "一份合成报告的后半段。\n".repeat(580));
+    fixture.write(A, &(metadata_line(A) + &user(&prompt) + &message_line(reply) + &user("Second synthetic question") + &message_line(&long)));
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    wait_until(&mut collector, |c| c.active_coverage_complete());
+    let messages = &collector.session(A).unwrap().messages;
+    assert!(messages.iter().any(|m| m.text == reply), "a long opening prompt must leave room for its answer");
+    assert!(messages.iter().any(|m| m.text.contains(middle)), "the middle of a long reply should provide an independent observation");
+    assert!(messages.iter().filter(|m| m.turn == 2 && m.role == "assistant").all(|m| long.contains(&m.text)), "each excerpt must be contiguous in its source");
+    assert!(messages.iter().map(|m| m.text.len()).sum::<usize>() <= LIVE_WINDOW_BYTES);
+}
+
+#[test]
+fn live_fingerprints_cover_visible_progress_before_the_final_answer() {
+    use serde_json::json;
+    let fixture = Fixture::new("visible-progress");
+    let line = |phase: &str, text: &str| json_line(json!({"type":"response_item","payload":{
+        "type":"message","role":"assistant","phase":phase,"content":[{"type":"output_text","text":text}]}}));
+    let progress = "I finished the first synthetic check and am comparing its measurements against the second.";
+    let hidden = "Hidden synthetic detail must never provide visible evidence.";
+    fixture.write(A, &(metadata_line(A) + &line("commentary",progress) + &line("analysis",hidden)));
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    wait_until(&mut collector, |c| c.active_coverage_complete());
+    let session = collector.session(A).unwrap();
+    assert!(session.messages.iter().any(|m| m.text == progress));
+    assert!(session.messages.iter().all(|m| !m.text.contains(hidden)));
+    assert_eq!(session.assistant_completion.count, 0);
+}
+
+#[test]
 fn live_oversized_tool_record_and_old_turns_keep_active_ready() {
     let fixture = Fixture::new("live-large-non-body");
     let meaningful = |label: &str| format!("{label} {}", "保留当前指纹并遵守顺序。".repeat(650));

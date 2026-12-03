@@ -73,5 +73,11 @@ int main() {
         std::fputs("Inline ranges must share a line and an unobstructed ancestry.\n", stderr);
         return 1;
     }
+    const std::wstring linkedSentence = L"Two visible words link the independent readings to a confirmed source.";
+    if (SubstantiveProse(linkedSentence, false) || !SubstantiveProse(linkedSentence, true) ||
+        SubstantiveProse(L"small", true)) {
+        std::fputs("A lone link or short run must not provide a body fragment.\n", stderr);
+        return 1;
+    }
     std::puts("Native sampling point plan covers the left and middle chat body in vertical order.");
 }

@@ -18,7 +18,9 @@ namespace ContextViewer.Identity
         internal const string WindowPrefix = "viewport/anchor/";
 
         private static readonly Regex Prefix = new Regex(@"^(?:#{1,6}\s+|>\s*|[-+*•]\s+|\d+[.)]\s+)", RegexOptions.CultureInvariant);
-        private static readonly Regex Link = new Regex(@"!?\[([^\[\]\r\n]+)\]\(<?(?:https?://|mailto:)[^\r\n()]+>?\)", RegexOptions.CultureInvariant);
+        // The viewport exposes only the label, including for repository files and
+        // Codex links. Neither a scheme nor its destination identifies the chat.
+        private static readonly Regex Link = new Regex(@"!?\[([^\[\]\r\n]+)\]\((?:<[^<>\r\n]+>|(?:[^\s()<>]|\([^\s()<>]*\))+)\)", RegexOptions.CultureInvariant);
         private static readonly Regex Emphasis = new Regex(@"(\*{1,3}|_{1,3}|~{2})(?=\S)(.+?)(?<=\S)\1", RegexOptions.CultureInvariant);
         private static readonly Regex Escapes = new Regex(@"\\([\p{P}\p{S}])", RegexOptions.CultureInvariant);
         private static readonly Regex Rule = new Regex(@"^(?:[-:*_\s|])+$", RegexOptions.CultureInvariant);

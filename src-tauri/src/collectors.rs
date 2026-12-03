@@ -32,7 +32,7 @@ const LIVE_ACTIVE_SESSIONS: usize = 50;
 const LIVE_RECENT_TURNS: u64 = 8;
 const LIVE_WINDOW_BYTES: usize = 32 * 1024;
 const LIVE_FIRST_BYTES: usize = 6 * 1024;
-const LIVE_MESSAGE_EDGE: usize = 5 * 1024;
+const LIVE_EXCERPT_BYTES: usize = 5 * 1024;
 const LIVE_MAX_MESSAGES: usize = 128;
 
 pub(crate) fn quota_sample_current(sample: Option<&str>, reset: Option<u64>, now: u64) -> bool {
@@ -269,37 +269,41 @@ impl Tail {
     fn retain_live_message(&mut self, role: &str, parts: &[&str], size: usize) {
         let first = *self.first_turn.get_or_insert(self.turn);
         let old_turn = self.turn.saturating_sub(LIVE_RECENT_TURNS - 1);
-        self.snapshot.messages.retain(|message| message.turn == first || message.turn >= old_turn);
-        if self.turn == first && self.snapshot.messages.iter().filter(|message| message.turn == first)
-            .map(|message| message.text.len()).sum::<usize>() >= LIVE_FIRST_BYTES
-        {
-            return;
-        }
+        let messages = &mut self.snapshot.messages;
+        messages.retain(|message| message.turn == first || message.turn >= old_turn);
+        let limit = if self.turn == first { LIVE_FIRST_BYTES / 2 } else { 3 * LIVE_EXCERPT_BYTES };
         let text = parts.join("\n");
-        // Keep the ends of unusually long prose as separate observations. They
-        // must never be joined across the omitted portion to create a match.
-        let ranges = if size <= 2 * LIVE_MESSAGE_EDGE && self.turn != first {
+        // Keep readings from the beginning, middle and end separate. Concatenating
+        // them would invent text at the boundaries of the omitted paragraphs.
+        let ranges = if size <= limit {
             vec![text.as_str()]
-        } else if self.turn == first {
-            let available = LIVE_FIRST_BYTES.saturating_sub(self.snapshot.messages.iter()
-                .filter(|message| message.turn == first).map(|message| message.text.len()).sum());
-            vec![&text[..text.floor_char_boundary(available.min(size))]]
         } else {
-            vec![&text[..text.floor_char_boundary(LIVE_MESSAGE_EDGE)],
-                &text[text.ceil_char_boundary(size - LIVE_MESSAGE_EDGE)..]]
+            let width = limit / 3;
+            [0, (size - width) / 2, size - width].into_iter().map(|start|
+                &text[text.ceil_char_boundary(start)..text.floor_char_boundary(start + width)]).collect()
         };
-        for part in ranges.into_iter().filter(|part| !part.is_empty()) {
-            self.snapshot.messages.push(CompletedMessage {
-                turn: self.turn, role: role.to_owned(), text: part.to_owned(), completed: true,
+        if self.turn == first {
+            // Reserve space for both people. An opening prompt or progress note
+            // must not prevent a later reply in the same turn from being indexed.
+            let same_role = |m: &CompletedMessage| m.turn == first && m.role == role;
+            let held: usize = messages.iter().filter(|m| same_role(m)).map(|m| m.text.len()).sum();
+            let added: usize = ranges.iter().map(|part| part.len()).sum();
+            let mut reclaim = (held + added).saturating_sub(limit);
+            messages.retain(|m| {
+                if reclaim == 0 || !same_role(m) { return true; }
+                reclaim = reclaim.saturating_sub(m.text.len());
+                false
             });
-            self.snapshot.fingerprint_epoch = 0;
         }
-        while self.snapshot.messages.len() > LIVE_MAX_MESSAGES
-            || self.snapshot.messages.iter().map(|message| message.text.len()).sum::<usize>() > LIVE_WINDOW_BYTES
-        {
-            let remove = self.snapshot.messages.iter().position(|message| message.turn != first).unwrap_or(0);
-            self.snapshot.messages.remove(remove);
+        messages.extend(ranges.into_iter().map(|part| CompletedMessage {
+            turn: self.turn, role: role.to_owned(), text: part.to_owned(), completed: true,
+        }));
+        let mut bytes: usize = messages.iter().map(|m| m.text.len()).sum();
+        while messages.len() > LIVE_MAX_MESSAGES || bytes > LIVE_WINDOW_BYTES {
+            let remove = messages.iter().position(|m| m.turn != first).unwrap_or(0);
+            bytes -= messages.remove(remove).text.len();
         }
+        self.snapshot.fingerprint_epoch = 0;
     }
 
     fn verify_position(&self, file: &mut File, key: (u32, u64), stamp: Stamp) -> io::Result<bool> {
@@ -423,7 +427,9 @@ impl Tail {
         let Some(role @ ("user" | "assistant")) = payload["role"].as_str() else {
             return true;
         };
-        if !matches!(payload["phase"].as_str(), None | Some("final_answer")) {
+        let phase = payload["phase"].as_str();
+        let visible_progress = self.live && role == "assistant" && phase == Some("commentary");
+        if !visible_progress && !matches!(phase, None | Some("final_answer")) {
             return true;
         }
         let content = payload["content"]

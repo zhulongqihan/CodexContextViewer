@@ -1,9 +1,11 @@
 import { connectionStatus, createQuickMatch, matchLabel } from './connection.mjs';
 import { quotaHistory, quotaWindows } from './quotas.mjs';
 import { compactTokens } from './readings.mjs';
+import { surfaceVisible } from './live-dom.mjs';
 
 const labels = {
   "zh-CN": {
+    waitingData:"等待读数", chatDetails:"查看会话",
     orbQueued: "请求排队中", orbWaiting: "等待首字", orbRunning: "回合进行中", orbStreaming: "流式生成中", orbElapsed: "已用时",
     context: "当前会话", quota: "模型额度", tokens: "Token 用量", speed: "速度对比", requests: "实时请求",
     cli: "命令行", settings: "设置", more: "更多", shortcuts: "快捷入口", orb: "悬浮圆球", orbit: "六项快捷入口",
@@ -13,6 +15,7 @@ const labels = {
     quotaName:"额度", quotaLeft:"额度余", weekLeft:"周余", shortLeft:"短余", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢复自动跟随", sampled:"上次采样", notRecorded:"未记录", sessionTotal:"本会话累计", openFailed:"未打开", actionFailed:"未打开，请切回 Codex 重试", drag:"拖动圆球", orbShortQueued:"排队", orbShortWaiting:"等首字", orbShortRunning:"运行中", orbShortStreaming:"生成中",
   },
   "zh-TW": {
+    waitingData:"等候讀數", chatDetails:"查看對話",
     orbQueued: "請求排隊中", orbWaiting: "等待首字", orbRunning: "回合進行中", orbStreaming: "串流生成中", orbElapsed: "已用時",
     context: "目前對話", quota: "模型額度", tokens: "Token 用量", speed: "速度比較", requests: "即時請求",
     cli: "命令列", settings: "設定", more: "更多", shortcuts: "快速入口", orb: "懸浮圓球", orbit: "六項快速入口",
@@ -22,6 +25,7 @@ const labels = {
     quotaName:"額度", quotaLeft:"額度餘", weekLeft:"週餘", shortLeft:"短餘", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢復自動跟隨", sampled:"上次採樣", notRecorded:"未記錄", sessionTotal:"本對話累計", openFailed:"未開啟", actionFailed:"未開啟，請切回 Codex 再試", drag:"拖曳圓球", orbShortQueued:"排隊", orbShortWaiting:"等首字", orbShortRunning:"執行中", orbShortStreaming:"生成中",
   },
   en: {
+    waitingData:"Awaiting data", chatDetails:"Chat details",
     orbQueued: "Request queued", orbWaiting: "Waiting for first token", orbRunning: "Turn in progress", orbStreaming: "Streaming", orbElapsed: "Elapsed",
     context: "Current chat", quota: "Model quota", tokens: "Token usage", speed: "Speed comparison", requests: "Live requests",
     cli: "Command line", settings: "Settings", more: "More", shortcuts: "Quick actions", orb: "Floating ring", orbit: "Six quick actions",
@@ -66,7 +70,7 @@ export function icon(name) {
   return `<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">${Object.hasOwn(shapes, name) ? shapes[name] : shapes.context}</svg>`;
 }
 
-const fullRoutes = Object.freeze(["quota", "context", "speed", "tokens", "requests", "cli", "settings", "more"]);
+const fullRoutes = Object.freeze(["quota", "context", "speed", "tokens", "more"]);
 const compactRoutes = Object.freeze(["quota", "context", "more"]);
 const numericRoutes = new Set(["quota", "context", "speed", "tokens"]);
 const menuRoutes = Object.freeze(["quota", "context", "history", "speed", "tokens", "requests", "cache", "cli", "settings"]);
@@ -208,7 +212,28 @@ export function createBar(root, api) {
   let currentMode;
   let controls = [];
   let latest;
-  const matching = createQuickMatch(api.invoke, () => update(latest));
+  const matching = createQuickMatch(api.invoke, () => {
+    if (surfaceVisible(document)) update(latest);
+  });
+  const status = document.createElement('span');
+  status.className = 'ccv-rail-status';
+  status.setAttribute('role','status');
+  const manual = actionButton(document,'ccv-rail-button ccv-rail-manual','');
+  manual.dataset.action = 'choose-chat';
+  let choosing = false;
+  let failedHost;
+  manual.addEventListener('click',async () => {
+    if (choosing) return;
+    choosing = true;
+    failedHost = undefined;
+    const host = latest?.hostGeneration ?? latest?.generation;
+    try {
+      await api.navigate('choose-chat');
+      if ((latest?.hostGeneration ?? latest?.generation) === host) matching.reset();
+    }
+    catch { failedHost = host; }
+    finally { choosing = false; update(latest); }
+  });
   const unpin = actionButton(document,'ccv-rail-button ccv-rail-unpin',icon("unpin"));
   unpin.hidden = true;
   unpin.addEventListener('click',async () => {
@@ -236,8 +261,9 @@ export function createBar(root, api) {
             const state = connectionStatus(latest);
             const phase = matching.phase(latest,state.key);
             if (phase === 'busy') return;
-            if (phase === 'start') { void matching.start(latest,state.key); return; }
-            if (phase === 'choose') { run(() => api.navigate('choose-chat')); return; }
+            if (phase === 'start') { failedHost = undefined; void matching.start(latest,state.key); return; }
+            if (phase === 'choose') return;
+            if (state.action === 'resume') { run(() => api.action('resume-collection')); return; }
           }
           run(() => api.navigate(route));
         });
@@ -246,25 +272,44 @@ export function createBar(root, api) {
       });
       const nodes = controls.map(item=>item.button);
       const context = controls.findIndex(item=>item.route === 'context');
-      if (context >= 0) nodes.splice(context + 1,0,unpin);
+      if (context >= 0) { nodes.unshift(status); nodes.splice(context + 2,0,manual,unpin); }
       root.replaceChildren(...nodes);
     }
     root.setAttribute("aria-label", word(prefs.locale, "shortcuts"));
     const readings = readingModel(snapshot, prefs);
     const connection = connectionStatus(snapshot,prefs.locale);
     const phase = matching.phase(snapshot,connection.key);
+    const ready = ['bound','pinned'].includes(connection.key);
+    const quiet = (mode === 'complete' || mode === 'compact') && (!ready || controls.every(({route}) => !numericRoutes.has(route) || readings[route].level === 'unknown'));
+    root.dataset.layout = quiet ? 'status' : 'readings';
+    status.hidden = !quiet;
+    const host = snapshot?.hostGeneration ?? snapshot?.generation;
+    if (ready || failedHost !== host) failedHost = undefined;
+    const message = phase === 'choose' ? matching.result(prefs.locale) : ready ? word(prefs.locale,'waitingData') : connection.short;
+    text(status,failedHost !== undefined ? word(prefs.locale,'openFailed') : message);
+    status.title = phase === 'choose' ? matching.result(prefs.locale,true) : connection.label;
+    const wasMatching = controls.find(({route})=>route === 'context')?.button === document.activeElement;
+    manual.hidden = !quiet || !(phase || connection.action === 'choose');
+    text(manual,matchLabel('choose',prefs.locale));
+    if (phase === 'choose') manual.dataset.matchAction = 'choose';
+    else delete manual.dataset.matchAction;
     root.dataset.connection = connection.key;
     unpin.hidden = connection.key !== 'pinned' || !controls.some(item => item.route === 'context');
     describe(unpin,`${word(prefs.locale,'pinned')} · ${word(prefs.locale,'unpinHint')}`);
     for (const { route, button, value, label } of controls) {
       const reading = readings[route];
+      if (quiet) {
+        button.hidden = route === 'context' ? phase === 'choose' || (!phase && !ready && (!connection.action || connection.action === 'choose')) : route !== 'more';
+      } else {
+        button.hidden = numericRoutes.has(route) && reading.level === 'unknown';
+      }
       const binding = route === "context" ? snapshot?.identity?.status : null;
       const bindingMode = binding === "pinned" ? "pinned" : binding === "bound" ? "following" : null;
       if (route === "context") button.dataset.binding = binding ?? "unknown";
       const title = word(prefs.locale, route);
       describe(button, bindingMode ? `${title} · ${word(prefs.locale, bindingMode)}` : title, value ? reading : route === 'more' ? {detail:connection.label} : null);
       if (route === 'context') {
-        if (phase) {
+        if (phase && phase !== 'choose') {
           button.dataset.matchAction = phase;
           describe(button,matchLabel(phase,prefs.locale),{detail:connection.label});
         } else delete button.dataset.matchAction;
@@ -282,10 +327,14 @@ export function createBar(root, api) {
         const narrowLabel = mode === 'compact' || connection.key === 'pinned' || reading.level === 'historical';
         const metricLabel = (narrowLabel ? reading.compactLabel : null) ?? reading.label ?? '';
         text(label,bindingMode === 'pinned' ? word(prefs.locale,'occupied') : metricLabel);
-        text(value,awaiting ? matchLabel(phase,prefs.locale) || connection.short : reading.value);
+        const statusAction = matchLabel(phase,prefs.locale) || (connection.action === 'resume' ? connection.actionLabel : word(prefs.locale,'chatDetails'));
+        text(value,quiet ? statusAction : reading.value);
+        if (quiet) label.hidden = true;
+        if (quiet && route === 'context' && !phase) describe(button,statusAction,{detail:connection.label});
         paintRing(button, reading);
       }
     }
+    if (phase === 'choose' && wasMatching) manual.focus({preventScroll:true});
   }
 
   update();
