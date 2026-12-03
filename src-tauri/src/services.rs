@@ -22,6 +22,8 @@ use windows_sys::Win32::System::JobObjects::{
 
 #[path = "analytics_query.rs"]
 mod analytics_query;
+#[path = "navigation.rs"]
+mod navigation;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(420);
 const INDEX_TIMEOUT: Duration = Duration::from_secs(2);
@@ -954,28 +956,27 @@ fn live_candidate_wait_reason(collector: &Collector) -> &'static str {
     }
 }
 
-fn probe(worker: &mut IdentityWorker, request: &Request, index_generation: u64) -> Result<Value, IdentityFailure> {
+fn host_operation(request: &Request, op: &str) -> Value {
     let host = &request.host;
-    let hwnd = format!("0x{:X}", host.hwnd);
-    let started = host.process_start_file_time.to_string();
-    let response = worker.request(json!({
-        "op": "probe", "hwnd": hwnd, "pid": host.pid,
-        "processStartFileTime": started,
-        "windowGeneration": host.window_generation, "bindingGeneration": request.binding_generation,
-        "indexGeneration": index_generation
-    }), PROBE_TIMEOUT)?;
-    if response.get("op").and_then(Value::as_str) != Some("probe")
-        || response.get("hwnd").and_then(Value::as_str) != Some(hwnd.as_str())
-        || response.get("pid").and_then(Value::as_u64) != Some(u64::from(host.pid))
-        || response.get("processStartFileTime").and_then(Value::as_str) != Some(started.as_str())
-        || response.get("windowGeneration").and_then(Value::as_u64) != Some(host.window_generation)
-        || response.get("bindingGeneration").and_then(Value::as_u64)
-            != Some(request.binding_generation)
-        || response.get("indexGeneration").and_then(Value::as_u64) != Some(index_generation)
-    {
+    json!({"op":op, "hwnd":format!("0x{:X}",host.hwnd), "pid":host.pid,
+        "processStartFileTime":host.process_start_file_time.to_string(),
+        "windowGeneration":host.window_generation, "bindingGeneration":request.binding_generation})
+}
+
+fn checked_reply(send: &mut impl FnMut(Value, Duration) -> Result<Value, IdentityFailure>, packet: Value, timeout: Duration) -> Result<Value, IdentityFailure> {
+    let fields = ["op", "hwnd", "pid", "processStartFileTime", "windowGeneration", "bindingGeneration", "indexGeneration"];
+    let scope: Vec<_> = fields.iter().filter_map(|key| packet.get(*key).map(|v| (*key, v.clone()))).collect();
+    let response = send(packet, timeout)?;
+    if !scope.iter().all(|(key, value)| response.get(*key) == Some(value)) {
         return Err(IdentityFailure::Unavailable);
     }
     Ok(response)
+}
+
+fn body_operation(request: &Request, index: u64) -> Value {
+    let mut packet = host_operation(request, "probe");
+    packet["indexGeneration"] = json!(index);
+    packet
 }
 
 fn record_probe(
@@ -1033,6 +1034,7 @@ fn loop_worker(
     let mut worker = None;
     let automatic_index = identity_path.is_some();
     let live = allowed.is_none();
+    let mut navigation = navigation::Navigation::new(&root);
     let mut retry_worker_at = Instant::now();
     let mut catalog_revision = None;
     let mut analytics_revision = None;
@@ -1131,6 +1133,7 @@ fn loop_worker(
         // A window can change while the catalog is being refreshed. Sample the
         // latest requested generation, not the one seen at the start of the loop.
         let requests = state.lock().expect("service state").active_requests();
+        navigation.retain(&requests);
         for request in requests {
             let generation = request.binding_generation;
             let mut sample_ms = None;
@@ -1151,13 +1154,25 @@ fn loop_worker(
             } else if !automatic_index {
                 unknown("fingerprint-index-unavailable", generation)
             } else if let Some(reason) = candidate_wait_reason {
+                if live && reason == "candidate-coverage-incomplete" {
+                    if let Some(helper) = worker.as_mut() {
+                        if navigation.prioritize(&request, collector, &mut |p,t| helper.request(p,t)).is_err() {
+                            worker = None;
+                        }
+                    }
+                }
                 unknown(reason, generation)
             } else if worker.is_none() {
                 unknown("identity-worker-unavailable", generation)
             } else {
                 let reply = if let (Some(worker), Some((index, true))) = (worker.as_mut(), indexed) {
                     let began = Instant::now();
-                    let reply = probe(worker, &request, index);
+                    let mut send = |p,t| worker.request(p,t);
+                    let reply = if live {
+                        navigation.probe(&request, collector, index, &mut send)
+                    } else {
+                        checked_reply(&mut send, body_operation(&request, index), PROBE_TIMEOUT)
+                    };
                     sample_ms = Some(began.elapsed().as_millis() as u64);
                     if allowed.is_some() {
                         record_probe(&state, &request, began, reply.as_ref().ok());

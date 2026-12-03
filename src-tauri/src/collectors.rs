@@ -2,6 +2,8 @@
 mod activity;
 #[path = "collectors/platform.rs"]
 mod platform;
+#[path = "collectors/session_titles.rs"]
+mod session_titles;
 #[path = "collectors/workbench.rs"]
 mod workbench;
 #[cfg(test)]
@@ -17,6 +19,7 @@ use std::{
 };
 
 pub(crate) use activity::unix_seconds;
+pub(crate) use session_titles::SessionTitles;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -34,6 +37,31 @@ const LIVE_WINDOW_BYTES: usize = 32 * 1024;
 const LIVE_FIRST_BYTES: usize = 6 * 1024;
 const LIVE_EXCERPT_BYTES: usize = 5 * 1024;
 const LIVE_MAX_MESSAGES: usize = 128;
+const CANDIDATE_ROWS: usize = 98;
+const CANDIDATE_BYTES: usize = 48 * 1024;
+const CANDIDATE_IO: usize = 1024 * 1024;
+
+struct MessageLocation {
+    offset: u64,
+    bytes: usize,
+    turn: u64,
+    hash: u64,
+}
+
+fn visible_message(payload: &Value, live: bool) -> Option<(&str, Vec<&str>)> {
+    let role = payload["role"].as_str()?;
+    if !matches!(role, "user" | "assistant") { return None }
+    let phase = payload["phase"].as_str();
+    if !(matches!(phase, None | Some("final_answer")) || (live && role == "assistant" && phase == Some("commentary"))) {
+        return None;
+    }
+    let expected = if role == "user" { "input_text" } else { "output_text" };
+    let parts = payload["content"].as_array().into_iter().flatten()
+        .filter(|part| part["type"].as_str() == Some(expected))
+        .filter_map(|part| part["text"].as_str()).collect();
+    Some((role, parts))
+}
+
 
 pub(crate) fn quota_sample_current(sample: Option<&str>, reset: Option<u64>, now: u64) -> bool {
     sample.and_then(unix_seconds).is_some_and(|seconds| seconds <= now && now - seconds <= 900)
@@ -211,6 +239,51 @@ impl Stamp {
     }
 }
 
+#[derive(PartialEq, Eq)]
+struct FileRevision {
+    key: (u32, u64),
+    len: u64,
+    written: i64,
+    changed: i64,
+}
+
+impl FileRevision {
+    fn from_file(file: &File) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
+            BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO,
+        };
+        let handle = file.as_raw_handle();
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        let mut basic = FILE_BASIC_INFO::default();
+        // Both queries inspect this already verified, read-only handle.
+        let ok = unsafe {
+            GetFileInformationByHandle(handle, &mut info) != 0
+                && GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                ) != 0
+        };
+        if !ok {
+            return Err(io::Error::last_os_error());
+        }
+        let len = u64::from(info.nFileSizeHigh) << 32 | u64::from(info.nFileSizeLow);
+        if info.nNumberOfLinks != 1 {
+            return Err(platform::invalid("file has multiple links"));
+        }
+        let file_id = u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow);
+        Ok(Self {
+            key: (info.dwVolumeSerialNumber, file_id),
+            len,
+            written: basic.LastWriteTime,
+            changed: basic.ChangeTime,
+        })
+    }
+}
+
 struct Candidate {
     path: PathBuf,
     stamp: Stamp,
@@ -234,6 +307,10 @@ struct Tail {
     fingerprint_incomplete: bool,
     live: bool,
     first_turn: Option<u64>,
+    candidate_rows: VecDeque<MessageLocation>,
+    candidate_revision: Option<FileRevision>,
+    header_bytes: usize,
+    row_hasher: std::hash::RandomState,
     skipped_non_body: u64,
     unclassified_large: u64,
 }
@@ -261,6 +338,10 @@ impl Tail {
             fingerprint_incomplete: false,
             live,
             first_turn: None,
+            candidate_rows: VecDeque::new(),
+            candidate_revision: None,
+            header_bytes: 0,
+            row_hasher: Default::default(),
             skipped_non_body: 0,
             unclassified_large: 0,
         }
@@ -325,7 +406,7 @@ impl Tail {
         Ok(retained == self.anchor)
     }
 
-    fn apply(&mut self, entry: &Value, fingerprints_allowed: bool) -> bool {
+    fn apply(&mut self, entry: &Value, fingerprints_allowed: bool, line: Option<&[u8]>) -> bool {
         let payload = &entry["payload"];
         let Some(kind) = entry["type"].as_str() else {
             return true;
@@ -358,7 +439,7 @@ impl Tail {
             }
             ("turn_context", _) => self.snapshot.activity.turn_context(payload, stamp),
             ("response_item", Some("message")) => {
-                let accepted = self.message(payload, entry["timestamp"].as_str(), fingerprints_allowed);
+                let accepted = self.message(payload, entry["timestamp"].as_str(), fingerprints_allowed, line);
                 if accepted { self.snapshot.workbench.observed(entry, self.turn, stamp); }
                 return accepted;
             }
@@ -423,29 +504,9 @@ impl Tail {
         payload: &Value,
         timestamp: Option<&str>,
         fingerprints_allowed: bool,
+        line: Option<&[u8]>,
     ) -> bool {
-        let Some(role @ ("user" | "assistant")) = payload["role"].as_str() else {
-            return true;
-        };
-        let phase = payload["phase"].as_str();
-        let visible_progress = self.live && role == "assistant" && phase == Some("commentary");
-        if !visible_progress && !matches!(phase, None | Some("final_answer")) {
-            return true;
-        }
-        let content = payload["content"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let expected = if role == "user" {
-            "input_text"
-        } else {
-            "output_text"
-        };
-        let parts: Vec<_> = content
-            .iter()
-            .filter(|part| part["type"].as_str() == Some(expected))
-            .filter_map(|part| part["text"].as_str())
-            .collect();
+        let Some((role, parts)) = visible_message(payload, self.live) else { return true };
         if role == "user" && self.snapshot.recent_preview.is_none() {
             self.snapshot.recent_preview = parts.iter().find_map(|text| activity::recent_preview(text));
         }
@@ -489,6 +550,16 @@ impl Tail {
         }
         if self.live && size > 0 {
             self.retain_live_message(role, &parts, size);
+            if let Some(bytes) = line.filter(|line| line.len() < CANDIDATE_IO) {
+                use std::hash::BuildHasher;
+                if self.candidate_rows.len() == CANDIDATE_ROWS {
+                    self.candidate_rows.remove(2); // Preserve the two opening messages.
+                }
+                self.candidate_rows.push_back(MessageLocation {
+                    offset: self.offset, bytes: bytes.len(), turn: self.turn,
+                    hash: self.row_hasher.hash_one(bytes),
+                });
+            }
         } else if exceeds_message_limit {
             self.fingerprint_incomplete = true;
         } else if size > 0 {
@@ -584,6 +655,131 @@ impl Tail {
     fn ready(&self) -> bool {
         self.offset == self.stamp.size && self.invalid_lines == 0 && !self.fingerprint_incomplete
     }
+
+    fn verify_candidate_header(&self, file: &mut File) -> io::Result<()> {
+        #[derive(serde::Deserialize)]
+        struct Header { #[serde(rename = "type")] kind: String, payload: HeaderPayload }
+        #[derive(serde::Deserialize)]
+        struct HeaderPayload { id: String }
+        file.seek(SeekFrom::Start(0))?;
+        let mut bytes = vec![0; self.header_bytes];
+        file.read_exact(&mut bytes)?;
+        let parsed: Header = serde_json::from_slice(&bytes)
+            .map_err(|_| platform::invalid("invalid candidate metadata"))?;
+        if parsed.kind != "session_meta" || parsed.payload.id.len() != 36 ||
+            !parsed.payload.id.eq_ignore_ascii_case(&self.snapshot.thread_id) || !bytes.ends_with(b"\n") {
+            return Err(platform::invalid("candidate metadata mismatch"));
+        }
+        Ok(())
+    }
+
+    fn read_visible_candidate(&self) -> io::Result<Vec<CompletedMessage>> {
+        self.read_candidate_pass(None, true)
+    }
+
+    fn read_candidate_pass(&self, observed: Option<&FileRevision>, may_retry: bool) -> io::Result<Vec<CompletedMessage>> {
+        use std::hash::BuildHasher;
+        let pass_budget = CANDIDATE_IO / 2;
+        let fixed = 2 * self.header_bytes + self.anchor.len();
+        if self.header_bytes == 0 || self.anchor.is_empty() || fixed >= pass_budget || self.candidate_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut file = platform::open_read(&self.path)?;
+        let revision = FileRevision::from_file(&file)?;
+        if observed.is_some_and(|prior| prior != &revision && (prior.key != revision.key || revision.len <= prior.len)) {
+            return Err(platform::invalid("candidate changed before replay"));
+        }
+        let expected = self.candidate_revision.as_ref().ok_or_else(|| platform::invalid("unverified candidate"))?;
+        if revision != *expected && (revision.key != expected.key || revision.len <= expected.len) {
+            return Err(platform::invalid("candidate changed since indexing"));
+        }
+        self.verify_candidate_header(&mut file)?;
+        file.seek(SeekFrom::Start(self.offset - self.anchor.len() as u64))?;
+        let mut anchor = vec![0; self.anchor.len()];
+        file.read_exact(&mut anchor)?;
+        if anchor != self.anchor { return Err(platform::invalid("candidate tail changed")) }
+        let mut budget = pass_budget - fixed;
+        let mut rows = Vec::new();
+        let openings = self.candidate_rows.iter().take(2);
+        let recent = self.candidate_rows.iter().skip(2).rev();
+        for row in openings.chain(recent) {
+            if row.offset < self.header_bytes as u64 || row.offset.checked_add(row.bytes as u64).is_none_or(|end| end > expected.len) {
+                return Err(platform::invalid("invalid candidate record position"));
+            }
+            let cost = row.bytes + 1;
+            if cost <= budget {
+                budget -= cost;
+                rows.push(row);
+            }
+        }
+        rows.sort_unstable_by_key(|row| row.offset);
+        let mut messages = Vec::new();
+        let mut bytes = Vec::new();
+        for row in rows {
+            file.seek(SeekFrom::Start(row.offset - 1))?;
+            bytes.resize(row.bytes + 1, 0);
+            file.read_exact(&mut bytes)?;
+            let line = &bytes[1..];
+            if bytes[0] != b'\n' || !line.ends_with(b"\n") || self.row_hasher.hash_one(line) != row.hash {
+                return Err(platform::invalid("candidate record changed"));
+            }
+            let event: Value = serde_json::from_slice(line).map_err(|_| platform::invalid("invalid candidate record"))?;
+            let payload = &event["payload"];
+            if event["type"] != "response_item" || payload["type"] != "message" ||
+                payload["thread_id"].as_str().is_some_and(|id| !id.eq_ignore_ascii_case(&self.snapshot.thread_id)) {
+                return Err(platform::invalid("candidate record identity mismatch"));
+            }
+            let (role, parts) = visible_message(payload, true)
+                .ok_or_else(|| platform::invalid("candidate record is not a visible message"))?;
+            for text in parts.into_iter().filter(|part| !part.is_empty()) {
+                if messages.len() == LIVE_MAX_MESSAGES { break }
+                messages.push(CompletedMessage { turn:row.turn, role:role.to_owned(), text:text.to_owned(), completed:true });
+            }
+        }
+        self.verify_candidate_header(&mut file)?;
+        if platform::final_path(&file)? != self.path { return Err(platform::invalid("candidate path changed")) }
+        let after = FileRevision::from_file(&platform::open_read(&self.path)?)?;
+        if after != revision {
+            if may_retry && after.key == revision.key && after.len > revision.len {
+                return self.read_candidate_pass(Some(&after), false);
+            }
+            return Err(platform::invalid("candidate changed during read"));
+        }
+        Ok(candidate_excerpts(messages))
+    }
+}
+
+fn candidate_excerpts(messages: Vec<CompletedMessage>) -> Vec<CompletedMessage> {
+    if messages.iter().map(|m| m.text.len()).sum::<usize>() <= CANDIDATE_BYTES { return messages }
+    // Preserve small messages whole; share the remaining bytes among long messages.
+    let (mut low, mut high) = (0, CANDIDATE_BYTES);
+    while low < high {
+        let cap = low + (high - low).div_ceil(2);
+        if messages.iter().map(|m| cap.min(m.text.len())).sum::<usize>() <= CANDIDATE_BYTES {
+            low = cap;
+        } else {
+            high = cap - 1;
+        }
+    }
+    let mut extra_slots = LIVE_MAX_MESSAGES - messages.len();
+    let mut output = Vec::new();
+    for message in messages {
+        if message.text.len() <= low { output.push(message); continue }
+        let pieces = (low / 512).clamp(1, 7).min(1 + extra_slots);
+        extra_slots -= pieces - 1;
+        let width = low / pieces;
+        for piece in 0..pieces {
+            let start = if pieces == 1 { (message.text.len() - width) / 2 }
+                else { (message.text.len() - width) * piece / (pieces - 1) };
+            let from = message.text.ceil_char_boundary(start);
+            let to = message.text.floor_char_boundary(start + width);
+            if from < to {
+                output.push(CompletedMessage { turn:message.turn, role:message.role.clone(),
+                    text:message.text[from..to].to_owned(), completed:true });
+            }
+        }
+    }
+    output
 }
 
 pub struct Collector {
@@ -941,6 +1137,31 @@ impl Collector {
 
     pub fn candidate_count(&self) -> usize { self.catalog.len() }
 
+    pub(crate) fn candidate_messages(&self, id: &str) -> Vec<CompletedMessage> {
+        if !self.live || !self.scope_confirmed || !self.live_can_bind(id) { return Vec::new() }
+        self.tails.get(id).and_then(|tail| tail.read_visible_candidate().ok()).unwrap_or_default()
+    }
+
+    pub fn candidate_current(&self, id: &str, epoch: u64) -> bool {
+        if !self.live || !self.scope_confirmed || !self.live_can_bind(id) { return false }
+        let Some(tail) = self.tails.get(id) else { return false };
+        if epoch == 0 || tail.snapshot.fingerprint_epoch != epoch { return false }
+        let Some(expected) = &tail.candidate_revision else { return false };
+        platform::open_read(&tail.path).and_then(|file| FileRevision::from_file(&file))
+            .is_ok_and(|current| current == *expected || (current.key == expected.key && current.len > expected.len &&
+                tail.read_candidate_pass(Some(&current), true).is_ok_and(|rows| !rows.is_empty())))
+    }
+
+    pub(crate) fn prioritize_candidate(&mut self, id: &str) -> bool {
+        if !self.catalog.contains_key(id) { return false }
+        let Some(at) = self.pending.iter().position(|pending| pending == id) else { return false };
+        if at != 0 {
+            let candidate = self.pending.remove(at).expect("position belongs to pending queue");
+            self.pending.push_front(candidate);
+        }
+        true
+    }
+
     pub fn scope_confirmed(&self) -> bool { self.scope_confirmed }
 
     pub fn live_can_bind(&self, id: &str) -> bool {
@@ -1116,8 +1337,11 @@ fn read_candidate(
     let mut file = platform::open_read(&candidate.path)?;
     let key = platform::file_key(&file)?;
     let stamp = Stamp::from_metadata(&file.metadata()?);
+    let revision = if live { FileRevision::from_file(&file).ok() } else { None };
     let mut tail = match previous {
-        Some(tail) if tail.verify_position(&mut file, key, stamp)? => tail,
+        Some(tail) if tail.verify_position(&mut file, key, stamp)? &&
+            (tail.stamp.size != stamp.size || tail.candidate_revision.is_none() ||
+                tail.candidate_revision == revision) => tail,
         _ => Tail::new(candidate.path.clone(), id, key, stamp, live),
     };
     let is_initial = tail.offset == 0;
@@ -1148,6 +1372,7 @@ fn read_candidate(
         }
         tail.snapshot.activity.metadata(&header);
         tail.snapshot.workbench.observed(&header, 0, activity::source_timestamp(&header["timestamp"]));
+        tail.header_bytes = size;
         tail.offset = size as u64;
     }
     if let Some((resume, mut record)) = tail.oversized_resume.take() {
@@ -1170,7 +1395,7 @@ fn read_candidate(
         if size <= LINE_BUDGET && line.ends_with(b"\n") {
             match serde_json::from_slice::<Value>(&line) {
                 Ok(event) => {
-                    if !tail.apply(&event, fingerprints_allowed) {
+                    if !tail.apply(&event, fingerprints_allowed, Some(&line)) {
                         pending_read = true;
                         break;
                     }
@@ -1212,6 +1437,7 @@ fn read_candidate(
     tail.anchor.resize(anchor_size, 0);
     file.read_exact(&mut tail.anchor)?;
     tail.stamp = stamp;
+    tail.candidate_revision = revision.filter(|prior| tail.ready() && FileRevision::from_file(&file).ok().as_ref() == Some(prior));
     Ok((tail, pending_read))
 }
 
@@ -1263,9 +1489,9 @@ impl OversizedRecord {
         let skipped = match self {
             Self::NonBody => true,
             Self::InlineImage { json, open: false } => serde_json::from_slice::<Value>(&json).ok()
-                .is_some_and(|event| tail.apply(&event, fingerprints_allowed)),
+                .is_some_and(|event| tail.apply(&event, fingerprints_allowed, None)),
             Self::Compaction => read_compaction_metadata(file, tail.offset, end)?
-                .is_some_and(|event| tail.apply(&event, fingerprints_allowed)),
+                .is_some_and(|event| tail.apply(&event, fingerprints_allowed, None)),
             _ => false,
         };
         tail.invalid_lines += u64::from(!skipped);

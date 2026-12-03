@@ -144,6 +144,10 @@ try {
   const feedbackMs=await quickBar.evaluate(()=>Math.ceil(window.feedbackMs));
   assert.ok(feedbackMs<150,`click feedback took ${feedbackMs} ms`);
   assert.equal(await quickBar.evaluate(()=>window.calls.some(([key])=>['gate_refresh','gate_navigate','gate_paste_link','gate_pin'].includes(key))),false);
+  await quickBar.evaluate(()=>{window.fixtureState.identity.reason="candidate-record-pending";});
+  await quickBar.locator('[data-connection="reading"]').waitFor();
+  assert.equal(await match.getAttribute('aria-busy'),'true');
+  assert.equal(await manual.isVisible(),true);
   await quickBar.evaluate(()=>{window.fixtureState.identity.reason="uia-insufficient-visible-fragments";});
   await quickBar.locator('[data-match-action="choose"]').waitFor();
   assert.equal(await quickBar.getByRole('status').innerText(),'文字不足');

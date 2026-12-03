@@ -45,6 +45,7 @@ namespace ContextViewer.Identity
 
     internal sealed class MatchResult
     {
+        internal bool Extended;
         public string status { get; set; }
         public string reason { get; set; }
         public int candidateCount { get; set; }
@@ -435,7 +436,52 @@ namespace ContextViewer.Identity
             }
         }
 
-        private MatchResult MatchViewport(VisibleFrame frame)
+        internal MatchResult MatchCandidate(VisibleFrame frame, string expectedId, SourceMessage[] messages)
+        {
+            FingerprintIndex used;
+            return MatchCandidate(frame, expectedId, messages, null, out used);
+        }
+
+        internal MatchResult MatchCandidate(VisibleFrame frame, string expectedId, SourceMessage[] messages,
+            FingerprintIndex cached, out FingerprintIndex used)
+        {
+            used = null;
+            string id = ThreadLink.CanonicalId(expectedId);
+            if (id == null) return MatchResult.Unknown("candidate-invalid");
+            var ordinary = Match(frame);
+            if (ordinary.threadId != null)
+                return ordinary.threadId == id ? ordinary : MatchResult.Unknown("candidate-body-mismatch");
+            if (ordinary.reason != "no-match" || frame == null || !frame.ViewportFragments) return ordinary;
+            if (cached == null && (messages == null || messages.Length == 0)) return ordinary;
+            var candidate = cached ?? PrepareCandidate(id, messages);
+            if (candidate == null || candidate.ThreadCount != 1 || !candidate.threads.ContainsKey(id))
+                return MatchResult.Unknown("candidate-source-invalid");
+            var result = MatchViewport(frame, id, candidate);
+            if (result.threadId == null) return result;
+            if (result.threadId != id) return MatchResult.Unknown("candidate-body-mismatch");
+            used = candidate;
+            return result;
+        }
+
+        private static FingerprintIndex PrepareCandidate(string id, SourceMessage[] messages)
+        {
+            if (messages.Length > 128) return null;
+            int remainingBytes = 48 * 1024;
+            foreach (var message in messages)
+            {
+                if (message == null || message.text == null || message.text.Length > remainingBytes)
+                    return null;
+                remainingBytes -= Encoding.UTF8.GetByteCount(message.text);
+                if (remainingBytes < 0) return null;
+            }
+            try
+            {
+                return new FingerprintIndex(1, true, new[] { new SourceThread { id = id, messages = messages } });
+            }
+            catch (ArgumentException) { return null; }
+        }
+
+        private MatchResult MatchViewport(VisibleFrame frame, string replacedId = null, FingerprintIndex candidate = null)
         {
             if (!frame.RelativeOrderProven || String.IsNullOrEmpty(frame.ScopeToken) || frame.Parts.Length > 48)
                 return MatchResult.Unknown("viewport-order-not-proven");
@@ -469,7 +515,12 @@ namespace ContextViewer.Identity
                     var nextVerified = new Dictionary<string, Anchor>(StringComparer.Ordinal);
                     var strong = observation.Line || observation.Text.Length >= ViewportText.MinimumUnmarkedSliceLength;
                     var nextStrong = strong ? new Dictionary<string, Anchor>(StringComparer.Ordinal) : null;
-                    foreach (var anchor in LocateViewport(hash, observation, work))
+                    var anchors = LocateViewport(hash, observation, work);
+                    // Only this proof sees the candidate's longer ordered source. Peers
+                    // keep their original postings and share the same positional budget.
+                    if (candidate != null)
+                        anchors = anchors.Where(anchor => anchor.Id != replacedId).Concat(candidate.LocateViewport(hash, observation, work));
+                    foreach (var anchor in anchors)
                     {
                         AdvanceViewportCandidate(eligible, next, anchor);
                         if (strong) AdvanceViewportCandidate(strongCandidates, nextStrong, anchor);

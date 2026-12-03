@@ -1,4 +1,7 @@
 #include <Windows.h>
+#include <appmodel.h>
+#include <dwmapi.h>
+#pragma comment(lib, "dwmapi.lib")
 #include <UIAutomation.h>
 #include <wrl/client.h>
 #include <algorithm>
@@ -603,6 +606,280 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
         return ScopeChanged;
     return GetTickCount64() < deadline ? Ok : BudgetExceeded;
 }
+
+// Extract only two application controls. An offscreen button, a second selected
+// chat or an incomplete accessible name cannot supply a conversation title.
+constexpr size_t MaxTitleUnits = 512;
+
+bool TitleBoxInside(RECT box, RECT frame) {
+    return box.right > box.left && box.bottom > box.top && box.left >= frame.left &&
+        box.right <= frame.right && box.top >= frame.top && box.bottom <= frame.bottom;
+}
+
+bool TitleHeaderBox(RECT box, RECT frame, RECT main, UINT dpi) {
+    return TitleBoxInside(box, frame) && box.left >= main.left + MulDiv(8, dpi, 96) &&
+        box.right <= main.right && box.top >= main.top && box.bottom <= main.top + MulDiv(64, dpi, 96);
+}
+
+bool TitleSidebarBox(RECT box, RECT frame, RECT main) {
+    return TitleBoxInside(box, frame) && box.right <= main.left;
+}
+
+bool TitleSelected(bool selected, const std::wstring& properties) {
+    size_t begin = 0;
+    while (begin < properties.size()) {
+        const auto end = properties.find(L';', begin);
+        const auto count = end == std::wstring::npos ? properties.size() - begin : end - begin;
+        if (properties.compare(begin, count, L"current=false") == 0 ||
+            properties.compare(begin, count, L"selected=false") == 0) return false;
+        if (properties.compare(begin, count, L"current=page") == 0 ||
+            properties.compare(begin, count, L"selected=true") == 0) selected = true;
+        if (end == std::wstring::npos) break;
+        begin = end + 1;
+    }
+    return selected;
+}
+
+bool TitlePair(const std::wstring& a, const std::wstring& b, int headerCount, int selectedCount) {
+    return headerCount == 1 && selectedCount == 1 && !a.empty() && a.size() <= MaxTitleUnits && a == b &&
+        a.find(L'\u2026') == std::wstring::npos && a.find(L"...") == std::wstring::npos &&
+        std::none_of(a.begin(), a.end(), [](wchar_t c) { return c < L' ' || c == 0x7f; }) &&
+        std::any_of(a.begin(), a.end(), [](wchar_t c) { return !iswspace(c); });
+}
+
+struct TitleHost {
+    RECT frame{};
+    DWORD thread = 0;
+    FILETIME created{};
+    UINT dpi = 0;
+
+    bool Same(const TitleHost& other) const {
+        return thread == other.thread && CompareFileTime(&created, &other.created) == 0 &&
+            EqualRect(&frame, &other.frame) && dpi == other.dpi;
+    }
+};
+
+bool CheckTitleHost(HWND host, DWORD pid, TitleHost& scope) {
+    DWORD observed = 0, cloaked = 0;
+    if (!host || !pid || !IsWindowVisible(host) || !IsWindowEnabled(host) || IsIconic(host) ||
+        GetAncestor(host, GA_ROOT) != host || GetWindow(host, GW_OWNER) ||
+        FAILED(DwmGetWindowAttribute(host, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) || cloaked ||
+        !(scope.thread = GetWindowThreadProcessId(host, &observed)) || observed != pid ||
+        !GetWindowRect(host, &scope.frame) || !(scope.dpi = GetDpiForWindow(host))) return false;
+    HWND popup = GetLastActivePopup(host);
+    if (popup && popup != host && IsWindowVisible(popup)) return false;
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return false;
+    wchar_t family[128]{}, image[1024]{};
+    UINT32 familySize = static_cast<UINT32>(std::size(family));
+    DWORD imageSize = static_cast<DWORD>(std::size(image));
+    FILETIME exit{}, kernel{}, user{};
+    const bool valid = GetPackageFamilyName(process, &familySize, family) == ERROR_SUCCESS &&
+        wcscmp(family, L"OpenAI.Codex_2p2nqsd0c76g0") == 0 &&
+        QueryFullProcessImageNameW(process, 0, image, &imageSize) && wcsrchr(image, L'\\') &&
+        _wcsicmp(wcsrchr(image, L'\\'), L"\\ChatGPT.exe") == 0 &&
+        GetProcessTimes(process, &scope.created, &exit, &kernel, &user);
+    CloseHandle(process);
+    return valid && GetWindowThreadProcessId(host, &observed) == scope.thread && observed == pid;
+}
+
+ComPtr<IUIAutomationCondition> TitleCondition(IUIAutomation3* api, PROPERTYID property,
+        const wchar_t* value, PropertyConditionFlags flags = PropertyConditionFlags_None) {
+    VARIANT v{}; v.vt = VT_BSTR; v.bstrVal = SysAllocString(value);
+    ComPtr<IUIAutomationCondition> result;
+    if (v.bstrVal) api->CreatePropertyConditionEx(property, v, flags, &result);
+    VariantClear(&v);
+    return result;
+}
+
+ComPtr<IUIAutomationCondition> TitleType(IUIAutomation3* api, CONTROLTYPEID type) {
+    VARIANT v{}; v.vt = VT_I4; v.lVal = type;
+    ComPtr<IUIAutomationCondition> result;
+    api->CreatePropertyCondition(UIA_ControlTypePropertyId, v, &result);
+    return result;
+}
+
+struct TitleQueries {
+    ComPtr<IUIAutomationCondition> document, banner, toolbar, text, activeButton, popup;
+    ComPtr<IUIAutomationTreeWalker> parents;
+    ComPtr<IUIAutomationCacheRequest> parentProperties;
+
+    bool Ensure(IUIAutomation3* api) {
+        if (parents) return true;
+        TitleQueries q;
+        q.document = TitleType(api, UIA_DocumentControlTypeId);
+        q.banner = TitleCondition(api, UIA_AriaRolePropertyId, L"banner");
+        q.toolbar = TitleType(api, UIA_ToolBarControlTypeId);
+        q.text = TitleType(api, UIA_TextControlTypeId);
+        const auto button = TitleType(api, UIA_ButtonControlTypeId);
+        const auto current = TitleCondition(api, UIA_AriaPropertiesPropertyId, L"current=page", PropertyConditionFlags_MatchSubstring);
+        const auto aria = TitleCondition(api, UIA_AriaPropertiesPropertyId, L"selected=true", PropertyConditionFlags_MatchSubstring);
+        VARIANT yes{}; yes.vt = VT_BOOL; yes.boolVal = VARIANT_TRUE;
+        VARIANT no{}; no.vt = VT_BOOL; no.boolVal = VARIANT_FALSE;
+        ComPtr<IUIAutomationCondition> selection, active, visible, popupRole;
+        const auto dialog = TitleCondition(api, UIA_AriaRolePropertyId, L"dialog");
+        const auto menu = TitleCondition(api, UIA_AriaRolePropertyId, L"menu");
+        const auto alert = TitleCondition(api, UIA_AriaRolePropertyId, L"alertdialog");
+        std::array<IUIAutomationCondition*, 3> popupRoles{dialog.Get(), menu.Get(), alert.Get()};
+        if (!q.document || !q.banner || !q.toolbar || !q.text || !button || !current || !aria || !dialog || !menu || !alert ||
+            FAILED(api->CreatePropertyCondition(UIA_SelectionItemIsSelectedPropertyId, yes, &selection)) ||
+            FAILED(api->CreatePropertyCondition(UIA_IsOffscreenPropertyId, no, &visible)) ||
+            FAILED(api->CreateOrConditionFromNativeArray(popupRoles.data(), 3, &popupRole)) ||
+            FAILED(api->CreateAndCondition(visible.Get(), popupRole.Get(), &q.popup))) return false;
+        std::array<IUIAutomationCondition*, 3> choices{current.Get(), aria.Get(), selection.Get()};
+        if (FAILED(api->CreateOrConditionFromNativeArray(choices.data(), 3, &active)) ||
+            FAILED(api->CreateAndCondition(button.Get(), active.Get(), &q.activeButton)) ||
+            FAILED(api->get_ControlViewWalker(&q.parents)) ||
+            FAILED(api->CreateCacheRequest(&q.parentProperties)) ||
+            FAILED(q.parentProperties->AddProperty(UIA_ControlTypePropertyId)) ||
+            FAILED(q.parentProperties->AddProperty(UIA_ProcessIdPropertyId))) return false;
+        *this = std::move(q);
+        return true;
+    }
+};
+
+TitleQueries titleQueries;
+
+bool TitleVisible(IUIAutomationElement* e, DWORD pid, RECT& box) {
+    int observed = 0;
+    BOOL off = TRUE;
+    return e && SUCCEEDED(e->get_CurrentProcessId(&observed)) && static_cast<DWORD>(observed) == pid &&
+        SUCCEEDED(e->get_CurrentIsOffscreen(&off)) && !off && SUCCEEDED(e->get_CurrentBoundingRectangle(&box));
+}
+
+bool TitleButtonSelected(IUIAutomationElement* button) {
+    VARIANT v{};
+    const bool selected = SUCCEEDED(button->GetCurrentPropertyValueEx(UIA_SelectionItemIsSelectedPropertyId, TRUE, &v)) &&
+        v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE;
+    VariantClear(&v);
+    BSTR attributes = nullptr;
+    const bool read = SUCCEEDED(button->get_CurrentAriaProperties(&attributes));
+    const bool result = TitleSelected(selected, read && attributes ? attributes : L"");
+    SysFreeString(attributes);
+    return result;
+}
+
+// The active section in the navigation rail also declares current=page. Only a
+// selected button inside an actual list item and list can be the chat row.
+bool TitleListRow(IUIAutomationElement* button, DWORD pid, ULONGLONG until) {
+    ComPtr<IUIAutomationElement> node = button;
+    bool item = false;
+    for (int i = 0; i < 9 && GetTickCount64() < until; ++i) {
+        ComPtr<IUIAutomationElement> parent;
+        CONTROLTYPEID type = 0;
+        int process = 0;
+        if (FAILED(titleQueries.parents->GetParentElementBuildCache(node.Get(), titleQueries.parentProperties.Get(), &parent)) ||
+            !parent || FAILED(parent->get_CachedProcessId(&process)) || static_cast<DWORD>(process) != pid ||
+            FAILED(parent->get_CachedControlType(&type))) return false;
+        if (type == UIA_ListControlTypeId) return item;
+        if (type == UIA_ListItemControlTypeId) item = true;
+        else if (type != UIA_GroupControlTypeId) return false;
+        node = std::move(parent);
+    }
+    return false;
+}
+
+ComPtr<IUIAutomationElement> OneTitleElement(IUIAutomationElement* root, IUIAutomationCondition* condition) {
+    ComPtr<IUIAutomationElementArray> all;
+    ComPtr<IUIAutomationElement> only;
+    int count = 0;
+    if (SUCCEEDED(root->FindAll(TreeScope_Descendants, condition, &all)) && all &&
+        SUCCEEDED(all->get_Length(&count)) && count == 1) all->GetElement(0, &only);
+    return only;
+}
+
+bool TitleChildren(IUIAutomationElement* parent, IUIAutomationCondition* condition, TreeScope search,
+        ComPtr<IUIAutomationElementArray>& entries, int& count, int limit) {
+    return SUCCEEDED(parent->FindAll(search, condition, &entries)) && entries &&
+        SUCCEEDED(entries->get_Length(&count)) && count <= limit;
+}
+
+std::wstring TitleName(IUIAutomationElement* e) {
+    BSTR name = nullptr;
+    std::wstring result;
+    if (SUCCEEDED(e->get_CurrentName(&name)) && name && SysStringLen(name) <= MaxTitleUnits)
+        result.assign(name, SysStringLen(name));
+    SysFreeString(name);
+    return result;
+}
+
+bool ReadChatTitle(HWND host, DWORD pid, ULONGLONG until, wchar_t* output, size_t capacity) {
+    const WindowDpi awareness;
+    TitleHost before, after;
+    if (!awareness.prior || !CheckTitleHost(host, pid, before)) return false;
+    if (!client) client = new UiaClient;
+    if (!client->Ensure() || !titleQueries.Ensure(client->api.Get()) || GetTickCount64() >= until) return false;
+    ComPtr<IUIAutomationElement> root;
+    RECT rootBox{}, docBox{};
+    if (FAILED(client->api->ElementFromHandle(host, &root)) || !TitleVisible(root.Get(), pid, rootBox)) return false;
+    auto doc = OneTitleElement(root.Get(), titleQueries.document.Get());
+    if (!TitleVisible(doc.Get(), pid, docBox) || GetTickCount64() >= until) return false;
+    auto main = OneTitleElement(doc.Get(), client->mainRole.Get());
+    auto banner = OneTitleElement(doc.Get(), titleQueries.banner.Get());
+    RECT mainBox{}, bannerBox{};
+    if (!TitleVisible(main.Get(), pid, mainBox) || !TitleVisible(banner.Get(), pid, bannerBox) ||
+        mainBox.left <= before.frame.left || GetTickCount64() >= until) return false;
+    ComPtr<IUIAutomationElement> popup;
+    if (FAILED(doc->FindFirst(TreeScope_Descendants, titleQueries.popup.Get(), &popup)) || popup) return false;
+
+    ComPtr<IUIAutomationElementArray> bars, active;
+    ComPtr<IUIAutomationElement> header, row;
+    int barCount = 0, headerCount = 0, rowCount = 0, activeCount = 0;
+    if (!TitleChildren(banner.Get(), titleQueries.toolbar.Get(), TreeScope_Descendants, bars, barCount, 8)) return false;
+    for (int i = 0; i < barCount; ++i) {
+        if (GetTickCount64() >= until) return false;
+        ComPtr<IUIAutomationElement> bar;
+        ComPtr<IUIAutomationElementArray> texts;
+        int count = 0;
+        if (FAILED(bars->GetElement(i, &bar)) || !bar ||
+            !TitleChildren(bar.Get(), titleQueries.text.Get(), TreeScope_Children, texts, count, 8)) return false;
+        for (int j = 0; j < count; ++j) {
+            ComPtr<IUIAutomationElement> text;
+            RECT box{};
+            if (FAILED(texts->GetElement(j, &text)) || !text) return false;
+            if (TitleVisible(text.Get(), pid, box) && TitleHeaderBox(box, before.frame, mainBox, before.dpi)) {
+                if (++headerCount != 1) return false;
+                header = std::move(text);
+            }
+        }
+    }
+    if (!header || GetTickCount64() >= until || !TitleChildren(doc.Get(), titleQueries.activeButton.Get(),
+            TreeScope_Descendants, active, activeCount, 24)) return false;
+    for (int i = 0; i < activeCount; ++i) {
+        if (GetTickCount64() >= until) return false;
+        ComPtr<IUIAutomationElement> button;
+        RECT box{};
+        if (FAILED(active->GetElement(i, &button)) || !button) return false;
+        if (TitleVisible(button.Get(), pid, box) && TitleSidebarBox(box, before.frame, mainBox) &&
+            TitleButtonSelected(button.Get()) && TitleListRow(button.Get(), pid, until)) {
+            if (++rowCount != 1) return false;
+            row = std::move(button);
+        }
+    }
+    if (!row || GetTickCount64() >= until) return false;
+    const auto a = TitleName(header.Get()), b = TitleName(row.Get());
+    if (a.size() >= capacity || !TitlePair(a, b, headerCount, rowCount) || GetTickCount64() >= until) return false;
+    RECT headerBox{}, rowBox{}, currentMain{};
+    ComPtr<IUIAutomationElement> currentRoot;
+    if (!TitleVisible(main.Get(), pid, currentMain) || !EqualRect(&mainBox, &currentMain) ||
+        !TitleVisible(header.Get(), pid, headerBox) || !TitleHeaderBox(headerBox, before.frame, mainBox, before.dpi) ||
+        !TitleVisible(row.Get(), pid, rowBox) || !TitleSidebarBox(rowBox, before.frame, mainBox) ||
+        !TitleButtonSelected(row.Get()) || TitleName(header.Get()) != a || TitleName(row.Get()) != a ||
+        FAILED(client->api->ElementFromHandle(host, &currentRoot)) || !SameElement(*client, root.Get(), currentRoot.Get()) ||
+        !CheckTitleHost(host, pid, after) || !before.Same(after) || GetTickCount64() >= until) return false;
+    std::copy(a.begin(), a.end(), output);
+    output[a.size()] = L'\0';
+    return true;
+}
+}
+
+extern "C" __declspec(dllexport) int ccv_read_chat_title_v1(HWND host, DWORD pid, int budgetMs,
+    wchar_t* title, int capacity) noexcept {
+    if (!title || capacity < 1) return 0;
+    title[0] = L'\0';
+    if (capacity < 2 || budgetMs < 1 || budgetMs > 2500) return 0;
+    try { return ReadChatTitle(host, pid, GetTickCount64() + static_cast<unsigned>(budgetMs), title, capacity) ? 1 : 0; }
+    catch (...) { return 0; }
 }
 
 extern "C" __declspec(dllexport) int ccv_read_visible_v2(HWND host, DWORD pid, int budgetMs,
@@ -616,6 +893,7 @@ extern "C" __declspec(dllexport) int ccv_read_visible_v2(HWND host, DWORD pid, i
 }
 
 extern "C" __declspec(dllexport) void ccv_close_uia() noexcept {
+    titleQueries = {};
     delete client;
     client = nullptr;
 }

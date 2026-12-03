@@ -8,7 +8,7 @@ Codex Context Viewer 是面向 Microsoft Store 版 Codex 的 Windows x64 独立�
 
 - **日常读数**涵盖上下文占用、长短周期额度快照、生成速度、累计 Token 与实时请求。
 - **工作台**的 12 个模块支持日常、排障和自定义布局。总览可临时打开隐藏模块。用量明确区分最近请求、本会话累计和本机累计。费用明细区分 API 参考估算、缺费率和订阅实付。
-- **会话跟随**在可见文本唯一匹配后自动更新。识别未完成时可看原因、搜索历史会话后固定，或直接粘贴官方会话深链。
+- **会话跟随**在当前源码构建中会先核对窗口标题、侧栏选中的聊天和本地名称记录，再用可见正文确认读数。遇到同名或刚改名的聊天，会继续核对正文，也可以搜索聊天或粘贴官方会话链接来固定。
 - **本机管理**支持简中、繁中和英文，可复制或导出脱敏诊断。安装、更新、回滚和卸载均由使用者明确触发。
 
 ### 截图
@@ -60,7 +60,7 @@ Codex Context Viewer is an independent Windows x64 overlay and workbench for the
 
 **CLI and dashboard** use `ViewerCLI.cmd --help` from the install directory. `usage --period week --json` returns UTC-aligned usage, `monitor --once --json` returns a local sample, and `dashboard --port 0 --no-open` prints the temporary loopback URL. The dashboard offers Today, 7 days, 30 days and All, plus paging, three languages, and light and dark themes. Periods use UTC. Timestamps appear in local browser time. Press `Ctrl+C` to close the server.
 
-**Compatibility** was verified on Windows 11 x64 build 26200 and Microsoft Store `OpenAI.Codex` `26.1120.6357.0`. Viewer-owned windows provide attachment, docking, and the full workbench. The host composer, response footer, and native sidebar tabs are outside this integration. Normal operation reads supported local session records in read-only mode. The panel explains when identification is paused, in progress, ambiguous, or timed out. You can find a chat by searching history or paste an official link to pin it. Quota and timing reflect available logs, and estimated API costs are shown separately from subscription payments.
+**Compatibility** was verified on Windows 11 x64 build 26200 and Microsoft Store `OpenAI.Codex` `26.1120.6357.0`. Viewer-owned windows provide attachment, docking, and the full workbench. The host composer, response footer, and native sidebar tabs are outside this integration. The current source build checks the header and selected sidebar chat against the read-only local title index, then verifies the visible messages before showing a reading. If titles are duplicated or a rename is still being saved, the viewer can use the visible messages or you can choose the chat. You can also paste an official chat link to pin it. Quota and timing reflect available logs, and estimated API costs are shown separately from subscription payments.
 
 ## 从源码构建 / Build from source
 

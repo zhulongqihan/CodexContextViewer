@@ -11,6 +11,9 @@ bool SyntheticHitProof() {
     HWND group = CreateWindowW(L"BUTTON", L"Synthetic group", WS_CHILD | WS_VISIBLE | BS_GROUPBOX, 0, 0, 180, 80, host, nullptr, nullptr, nullptr);
     HWND leaf = CreateWindowW(L"STATIC", L"Synthetic fragment", WS_CHILD | WS_VISIBLE, 10, 10, 140, 20, group, nullptr, nullptr, nullptr);
     HWND cover = CreateWindowW(L"BUTTON", L"Synthetic button", WS_CHILD | WS_VISIBLE, 10, 10, 140, 20, group, nullptr, nullptr, nullptr);
+    wchar_t foreignTitle[32] = L"Previous synthetic title";
+    const bool rejected = ccv_read_chat_title_v1(host, GetCurrentProcessId(), 300, foreignTitle, 32) == 0 &&
+        foreignTitle[0] == 0;
     {
         UiaClient uia;
         ComPtr<IUIAutomationElement> root, enclosing, text, other;
@@ -20,7 +23,7 @@ bool SyntheticHitProof() {
             SUCCEEDED(uia.api->ElementFromHandle(leaf, &text)) &&
             SUCCEEDED(uia.api->ElementFromHandle(cover, &other))) {
             const auto until = GetTickCount64() + 1000;
-            pass = HitOnLeafPath(uia, enclosing.Get(), text.Get(), root.Get(), until) &&
+            pass = rejected && HitOnLeafPath(uia, enclosing.Get(), text.Get(), root.Get(), until) &&
                 !HitOnLeafPath(uia, other.Get(), text.Get(), root.Get(), until);
         }
     }
@@ -30,6 +33,38 @@ bool SyntheticHitProof() {
 }
 
 int main() {
+    const RECT frame{-1400, 80, -400, 800}, main{-1100, 120, -400, 800};
+    TitleHost original{frame, 11, {12, 13}, 96};
+    auto recycled = original;
+    recycled.created.dwLowDateTime++;
+    auto moved = original;
+    moved.frame.left++;
+    auto otherThread = original;
+    otherThread.thread++;
+    wchar_t missing[8] = L"dirty";
+    if (!original.Same(original) || original.Same(recycled) || original.Same(moved) || original.Same(otherThread) ||
+        ccv_read_chat_title_v1(nullptr, GetCurrentProcessId(), 300, missing, 8) != 0 || missing[0] != 0) {
+        std::fputs("A retired or absent window must not leave an earlier title in the output.\n", stderr);
+        return 1;
+    }
+    const RECT header{-1080, 128, -710, 157}, row{-1340, 200, -1120, 228};
+    const RECT input{-1080, 695, -710, 730}, overlap{-1130, 128, -1050, 157};
+    if (!TitleHeaderBox(header, frame, main, 96) || TitleHeaderBox(input, frame, main, 96) ||
+        !TitleSidebarBox(row, frame, main) || TitleSidebarBox(overlap, frame, main) ||
+        TitleHeaderBox(overlap, frame, main, 96) ||
+        !TitleSelected(false, L"level=1;current=page") || TitleSelected(false, L"current=page-old") ||
+        TitleSelected(false, L"notselected=true;current=false") || TitleSelected(false, L"") ||
+        TitleSelected(true, L"selected=false") || TitleSelected(false, L"current=page;selected=false") ||
+        !TitleSelected(true, L"") || !TitlePair(L"Synthetic chat", L"Synthetic chat", 1, 1) ||
+        TitlePair(L"Synthetic chat", L"Different chat", 1, 1) ||
+        TitlePair(L"Synthetic chat", L"Synthetic chat", 1, 2) ||
+        TitlePair(L"Synthetic chat", L"Synthetic chat", 2, 1) ||
+        TitlePair(L"Synthetic chat...", L"Synthetic chat...", 1, 1) ||
+        TitlePair(L"Synthetic chat\u2026", L"Synthetic chat\u2026", 1, 1) ||
+        TitlePair(L"", L"", 1, 1)) {
+        std::fputs("Independent title regions, unique selection and complete names are required.\n", stderr);
+        return 1;
+    }
     // A left-aligned reply can leave most of the right half blank. Include
     // physical rows that intersect both the left body and its middle lines.
     const int left = static_cast<int>(std::count_if(SamplePoints.begin(), SamplePoints.end(),

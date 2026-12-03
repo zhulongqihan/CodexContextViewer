@@ -57,7 +57,132 @@ namespace ContextViewer.Identity
         internal static object Run(out bool passed)
         {
             var cases = new SortedDictionary<string, bool>();
+            var unopened = new Request {
+                op = "navHint", hwnd = "0x0", pid = 7, processStartFileTime = "1",
+                windowGeneration = 2, bindingGeneration = 3
+            };
+            var serializer = new System.Web.Script.Serialization.JavaScriptSerializer();
+            var navReply = serializer.Deserialize<Dictionary<string, object>>(serializer.Serialize(new IdentityService().Process(unopened)));
+            cases["navigation-hint-without-index-echoes-request-and-never-binds"] =
+                navReply.ContainsKey("op") && (string)navReply["op"] == "navHint" &&
+                (string)navReply["hwnd"] == unopened.hwnd && (int)navReply["pid"] == unopened.pid &&
+                (string)navReply["processStartFileTime"] == "1" && (int)navReply["windowGeneration"] == 2 &&
+                (int)navReply["bindingGeneration"] == 3 && navReply["title"] == null && !navReply.ContainsKey("threadId");
+            var selected = new Request {
+                op = "probe", hwnd = "0xA", pid = 7, processStartFileTime = "1",
+                windowGeneration = 2, bindingGeneration = 3, candidateThreadId = A, candidateTitle = "Archive search"
+            };
+            var navigation = new NavigationHint(selected, selected.candidateTitle);
+            cases["candidate-full-title-is-required-before-and-after-body"] =
+                navigation.AppliesTo(selected) && navigation.SameTitle("Archive search") &&
+                !navigation.SameTitle("Archive") && !navigation.SameTitle("archive search") &&
+                !navigation.SameTitle("") && !navigation.SameTitle(null) && !navigation.SameTitle("Archive search\n");
+            selected.bindingGeneration--;
+            cases["candidate-hint-cannot-cross-old-binding-generation"] = !navigation.AppliesTo(selected);
+            selected.bindingGeneration++;
+            selected.processStartFileTime = "2";
+            cases["candidate-hint-cannot-cross-host-lifetimes"] = !navigation.AppliesTo(selected);
+            var fake = serializer.Deserialize<Dictionary<string, object>>(serializer.Serialize(new IdentityService().Process(selected)));
+            cases["candidate-request-with-a-made-up-hint-cannot-bind"] = (string)fake["reason"] == "navigation-unproven" && fake["threadId"] == null;
             var plain = new FingerprintIndex(1, true, new[] { Thread(A, Msg(P)), Thread(B, Msg(Q)) });
+            var candidate = new FingerprintIndex(7, true, new[] {
+                Thread(A, Msg(P), Msg(Q, 1)), Thread(B, Msg(S), Msg(R, 1))
+            });
+            var expanded = new[] { Msg(R), Msg(S, 1) };
+            FingerprintIndex firstProof;
+            var expandedFrame = Viewport(R, S);
+            var firstResult = candidate.MatchCandidate(expandedFrame, A, expanded, null, out firstProof);
+            var continuing = new Request {
+                op = "probe", hwnd = "0xA", pid = 7, processStartFileTime = "1",
+                windowGeneration = 2, bindingGeneration = 3, candidateThreadId = A,
+                candidateTitle = "Archive search", continueCandidate = true
+            };
+            var validatedNav = new NavigationHint(continuing, continuing.candidateTitle);
+            using (var cache = new CandidateCache())
+            {
+                bool reused = firstResult.threadId == A && firstProof != null;
+                for (int i = 0; i < 100 && reused; i++) {
+                    cache.Save(validatedNav, A, firstProof);
+                    var current = cache.Take(continuing);
+                    FingerprintIndex used;
+                    reused = current != null && Object.ReferenceEquals(current.Fingerprints, firstProof) &&
+                        candidate.MatchCandidate(expandedFrame, A, null, current.Fingerprints, out used).threadId == A &&
+                        Object.ReferenceEquals(used, firstProof) && cache.Take(continuing) == null;
+                }
+                cases["candidate-100-consecutive-confirmations-reuse-one-fingerprint-index"] = reused;
+                cache.Save(validatedNav, A, firstProof);
+                continuing.candidateTitle = "Another archive";
+                cases["candidate-changed-title-consumes-and-rejects-continuation"] = cache.Take(continuing) == null;
+                continuing.candidateTitle = "Archive search";
+                cases["candidate-rejected-continuation-cannot-be-replayed"] = cache.Take(continuing) == null;
+                cache.Save(validatedNav, A, firstProof);
+                cache.Clear();
+                cases["candidate-clearing-navigation-releases-extension"] = cache.Take(continuing) == null;
+                cache.Save(validatedNav, A, firstProof);
+                cache.InvalidateChangedSource(new[] { Thread(B, Msg(Q)) }, null);
+                cases["candidate-updating-peer-preserves-extension-for-revalidation"] = cache.Take(continuing) != null;
+                cache.Save(validatedNav, A, firstProof);
+                cache.InvalidateChangedSource(new[] { Thread(A, Msg(Q)) }, null);
+                cases["candidate-replacing-target-releases-extension"] = cache.Take(continuing) == null;
+                cache.Save(validatedNav, A, firstProof);
+                cache.InvalidateChangedSource(null, new[] { A });
+                cases["candidate-removing-target-releases-extension"] = cache.Take(continuing) == null;
+                cache.Save(validatedNav, A, firstProof);
+                continuing.bindingGeneration++;
+                cases["candidate-continuation-cannot-cross-new-generation"] = cache.Take(continuing) == null;
+                continuing.bindingGeneration--;
+            }
+            using (var idle = new CandidateCache(10))
+            {
+                idle.Save(validatedNav, A, firstProof);
+                System.Threading.Thread.Sleep(25);
+                cases["candidate-idle-expiry-requires-fresh-navigation"] = idle.Take(continuing) == null;
+            }
+            using (var fresh = new IdentityService())
+            {
+                var expired = serializer.Deserialize<Dictionary<string, object>>(serializer.Serialize(fresh.Process(continuing)));
+                cases["candidate-expired-protocol-refuses-to-display"] = (string)expired["reason"] == "navigation-unproven" &&
+                    expired["threadId"] == null && (bool)expired["extended"] == false;
+            }
+            FingerprintIndex ordinaryProof;
+            cases["candidate-releases-extension-on-ordinary-match"] =
+                candidate.MatchCandidate(Viewport(P, Q), A, null, firstProof, out ordinaryProof).threadId == A && ordinaryProof == null;
+            var changedPeers = new FingerprintIndex(8, true, new[] {
+                Thread(A, Msg(R), Msg(S, 1)), Thread(B, Msg(R), Msg(S, 1))
+            });
+            cases["candidate-continuation-rechecks-all-current-peers"] =
+                changedPeers.MatchCandidate(expandedFrame, A, null, firstProof, out ordinaryProof).candidateCount == 2 && ordinaryProof == null;
+            cases["candidate-old-viewport-not-in-active-tail"] = candidate.Match(Viewport(R, S)).reason == "no-match" &&
+                candidate.MatchCandidate(Viewport(R, S), A, expanded).threadId == A;
+            var peerOnly = new FingerprintIndex(4, true, new[] { Thread(B, Msg(S), Msg(R, 1)) });
+            cases["candidate-absent-from-tail-index-joins-only-for-current-match"] =
+                peerOnly.MatchCandidate(Viewport(R, S), A, expanded).threadId == A && peerOnly.ThreadCount == 1 &&
+                peerOnly.Pin("codex://threads/" + A).threadId == null;
+            cases["candidate-incomplete-peer-coverage-cannot-bind"] =
+                new FingerprintIndex(1, false, new SourceThread[0]).MatchCandidate(Viewport(R, S), A, expanded).reason == "index-coverage-incomplete";
+            cases["candidate-ordinary-proof-needs-no-extra-source"] =
+                candidate.MatchCandidate(Viewport(P, Q), A, null).threadId == A;
+            cases["candidate-conflicting-body-cannot-be-overruled"] =
+                candidate.MatchCandidate(Viewport(S, R), A, new[] { Msg(S), Msg(R, 1) }).reason == "candidate-body-mismatch" &&
+                candidate.MatchCandidate(Viewport(S, R), A, null).threadId == null;
+            var duplicate = new FingerprintIndex(3, true, new[] {
+                Thread(A, Msg(P), Msg(Q, 1)), Thread(B, Msg(P), Msg(Q, 1))
+            });
+            cases["candidate-peer-collision-remains-ambiguous"] =
+                duplicate.MatchCandidate(Viewport(P, Q), A, expanded).candidateCount == 2;
+            cases["candidate-overlay-is-scoped-to-one-proof"] =
+                candidate.Match(Viewport(R, S)).reason == "no-match" && candidate.Match(Viewport(P, Q)).threadId == A &&
+                candidate.Match(Viewport(S, R)).threadId == B && candidate.Generation == 7 && candidate.CoverageComplete && candidate.ThreadCount == 2;
+            cases["candidate-no-visible-body-or-repeats-cannot-bind"] =
+                candidate.MatchCandidate(null, A, expanded).threadId == null &&
+                candidate.MatchCandidate(Viewport(R, R), A, expanded).threadId == null;
+            cases["candidate-exact-nonviewport-cannot-use-extended-messages"] =
+                candidate.MatchCandidate(Frame(Part(R + S)), A, new[] { Msg(R + S) }).threadId == null;
+            cases["candidate-out-of-order-or-oversized-extension-rejected"] =
+                candidate.MatchCandidate(Viewport(R, S), A, new[] { Msg(R, 2), Msg(S, 1) }).threadId == null &&
+                peerOnly.MatchCandidate(Viewport(P, Q), A, new[] { Msg(Q), Msg(P, 1) }).threadId == null &&
+                candidate.MatchCandidate(Viewport(R, S), A, new[] { Msg(new string('测', 16385)), Msg(R), Msg(S) }).threadId == null &&
+                candidate.MatchCandidate(Viewport(R, S), A, Enumerable.Repeat(Msg(R + S), 129).ToArray()).threadId == null;
             cases["complete-exact"] = Bound(plain, A, "exact", Part(P));
             cases["role-mismatch"] = plain.Match(Frame(Part(P, role: "user"))).status == "unknown";
             cases["fixture-2-window-provenance"] = Bound(plain, A, "exact", Part(P)) && Bound(plain, B, "exact", Part(Q));

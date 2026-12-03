@@ -18,11 +18,42 @@ namespace ContextViewer.Identity
         private static extern int ccv_read_visible_v2(IntPtr window, uint pid, int budgetMs,
             [Out] char[] output, [Out] int[] lengths, out int count, out ulong token, out uint lineMask, [In, Out] int[] stats);
 
+        [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl,
+            CharSet = CharSet.Unicode, ExactSpelling = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
+        private static extern int ccv_read_chat_title_v1(IntPtr window, uint pid, int budgetMs,
+            [Out] char[] output, int capacity);
+
         [DllImport(NativeLibrary, CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
         [DefaultDllImportSearchPaths(DllImportSearchPath.AssemblyDirectory | DllImportSearchPath.System32)]
         private static extern void ccv_close_uia();
 
         private static bool nativeUsed;
+
+        internal static bool ValidTitle(string value)
+        {
+            return !String.IsNullOrWhiteSpace(value) && value.Length <= 512 && !value.Any(Char.IsControl);
+        }
+
+        internal static string ReadTitle(HostWindow host, Stopwatch elapsed, int budgetMs)
+        {
+            var remaining = budgetMs - elapsed.ElapsedMilliseconds;
+            if (remaining <= 0) return null;
+            var text = new char[513];
+            try
+            {
+                int status = ccv_read_chat_title_v1(host.Handle, host.ProcessId, (int)remaining, text, text.Length);
+                nativeUsed = true;
+                if (status != 1 || elapsed.ElapsedMilliseconds > budgetMs) return null;
+                int length = Array.IndexOf(text, '\0');
+                if (length <= 0) return null;
+                var title = new string(text, 0, length);
+                return ValidTitle(title) ? title : null;
+            }
+            catch (DllNotFoundException) { return null; }
+            catch (EntryPointNotFoundException) { return null; }
+            finally { Array.Clear(text, 0, text.Length); }
+        }
 
         internal static VisibleFrame Read(HostWindow host, Stopwatch elapsed, int budgetMs, out string reason, int[] stats = null)
         {

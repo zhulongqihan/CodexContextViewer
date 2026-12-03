@@ -702,6 +702,100 @@ fn live_fingerprints_cover_visible_progress_before_the_final_answer() {
 }
 
 #[test]
+fn candidate_reads_older_visible_body_only_from_the_verified_ready_file() {
+    let fixture = Fixture::new("candidate-body");
+    let user = |text: &str| json_line(serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":text}]}}));
+    let line = |phase: &str, text: &str| json_line(serde_json::json!({"type":"response_item","payload":{"type":"message","role":"assistant","phase":phase,"content":[{"type":"output_text","text":text}]}}));
+    let marker = "Distinct passage outside a standard excerpt.";
+    let long = "a".repeat(8000) + marker + &"b".repeat(28_000);
+    let mut body = metadata_line(A) + &user("Synthetic opening request") + &line("final_answer","Synthetic opening answer")
+        + &user("An older question") + &line("final_answer",&long);
+    for _ in 0..12 { body += &user("Another synthetic request"); }
+    body += &line("analysis","Hidden reasoning marker");
+    body += &json_line(serde_json::json!({"type":"response_item","payload":{"type":"function_call_output","output":"Hidden tool marker"}}));
+    let path = fixture.write(A, &body);
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    wait_until(&mut collector, |c| c.active_coverage_complete());
+    assert!(!collector.session(A).unwrap().messages.iter().any(|m| m.text.contains(marker)));
+    let epoch = collector.session(A).unwrap().fingerprint_epoch;
+    assert!(collector.candidate_current(A,epoch));
+    assert!(!collector.candidate_current(A,epoch + 1));
+    let messages = collector.candidate_messages(A);
+    assert!(messages.iter().any(|m| m.text.contains(marker)));
+    assert!(messages.iter().any(|m| m.text == "An older question"));
+    assert!(messages.windows(2).all(|pair| pair[0].turn <= pair[1].turn));
+    assert!(messages.iter().all(|m| !m.text.contains("Hidden")));
+    assert!(collector.candidate_messages(B).is_empty());
+    append(&path, &line("commentary","Synthetic reply still arriving"));
+    assert!(collector.candidate_current(A,epoch));
+    assert!(collector.candidate_messages(A).iter().any(|m| m.text.contains(marker)));
+    fs::write(&path, body.replace("Distinct passage", "Modified passage") + &line("commentary","Synthetic append")).unwrap();
+    assert!(!collector.candidate_current(A,epoch));
+    assert!(collector.candidate_messages(A).is_empty());
+    let old_stamp = fs::metadata(&path).unwrap().modified().unwrap();
+    fs::write(&path, body.replace("Distinct passage", "Modified passage")).unwrap();
+    fs::File::options().write(true).open(&path).unwrap().set_modified(old_stamp).unwrap();
+    assert!(!collector.candidate_current(A,epoch));
+    assert!(collector.candidate_messages(A).is_empty());
+    let other = fixture.0.join("synthetic-replacement");
+    fs::write(&other, body.replace(A,B)).unwrap();
+    fs::File::options().write(true).open(&other).unwrap().set_modified(old_stamp).unwrap();
+    fs::rename(other,&path).unwrap();
+    assert!(collector.candidate_messages(A).is_empty());
+    assert!(!collector.candidate_current(A,epoch));
+    fs::write(fixture.rollout("archived_sessions",A), &body).unwrap();
+    collector.rescan_next_refresh();
+    collector.refresh().unwrap();
+    assert_eq!(collector.diagnostics().ambiguous_ids, 1);
+    assert!(collector.candidate_messages(A).is_empty());
+    assert!(!collector.prioritize_candidate(A), "duplicate rollout paths cannot be prioritized");
+}
+
+#[test]
+fn pending_candidate_priority_reports_real_work() {
+    let fixture = Fixture::new("candidate-priority");
+    fixture.write(A, &metadata_line(A));
+    fixture.write(B, &metadata_line(B));
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    collector.reconcile(&BTreeSet::new(), true).unwrap();
+    assert_eq!(collector.pending.len(), 2);
+    assert!(!collector.prioritize_candidate(C));
+    let later = collector.pending[1].clone();
+    assert!(collector.prioritize_candidate(&later));
+    assert_eq!(collector.pending.front(), Some(&later));
+    assert!(collector.prioritize_candidate(&later), "work already at the front is still pending");
+    assert_eq!(collector.pending.len(), 2);
+    wait_until(&mut collector, |c| c.active_coverage_complete());
+    assert!(!collector.prioritize_candidate(&later));
+}
+
+#[test]
+fn candidate_replay_caps_its_offsets_io_messages_and_utf8_text() {
+    let fixture = Fixture::new("candidate-budgets");
+    let mut body = metadata_line(A);
+    for turn in 1..=128 {
+        let text = format!("Synthetic request {turn:03} 多字节 ").repeat(640);
+        body += &json_line(serde_json::json!({"type":"response_item","payload":{
+            "type":"message","role":"user","content":[{"type":"input_text","text":text}]}}));
+    }
+    fixture.write(A, &body);
+    let mut collector = Collector::open_live(fixture.0.clone()).unwrap();
+    wait_until(&mut collector, |c| c.live_can_bind(A));
+    assert_eq!(collector.tails[A].candidate_rows.len(), CANDIDATE_ROWS);
+    let evidence = collector.candidate_messages(A);
+    assert!(!evidence.is_empty());
+    assert!(evidence.len() <= LIVE_MAX_MESSAGES);
+    assert!(evidence.iter().map(|m| m.text.len()).sum::<usize>() <= CANDIDATE_BYTES);
+    assert!(evidence.iter().any(|m| m.turn == 1) && evidence.iter().any(|m| m.turn == 128));
+    // The oldest of the 96 recent offsets cannot fit alongside newer rows in the I/O allowance.
+    assert!(!evidence.iter().any(|m| m.turn == 33));
+    for m in &evidence {
+        let original = format!("Synthetic request {:03} 多字节 ",m.turn).repeat(640);
+        assert!(original.contains(&m.text));
+    }
+}
+
+#[test]
 fn live_oversized_tool_record_and_old_turns_keep_active_ready() {
     let fixture = Fixture::new("live-large-non-body");
     let meaningful = |label: &str| format!("{label} {}", "保留当前指纹并遵守顺序。".repeat(650));
