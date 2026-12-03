@@ -138,6 +138,11 @@ try {
       await rail.locator('[data-connection="identifying"]').waitFor();
       assert.deepEqual(await bounds(),initial,`${locale} ${mode} shifted controls during identification`);
       assert.deepEqual(await clipped(rail),[]);
+      for (const [reason,state] of [["no-match","unmatched"],["viewport-slice-unproven","insufficient"],["uia-chat-viewport-unproven","viewport"]]) {
+        await rail.evaluate(value => { window.fixtureState.identity.reason = value; }, reason);
+        await rail.locator(`[data-connection="${state}"]`).waitFor();
+        assert.deepEqual(await clipped(rail),[],`${locale} ${mode} clipped the identification result`);
+      }
       await rail.evaluate(value => {
         window.fixtureState.identity = {...value,status:"pinned",bindingGeneration:window.fixtureState.identity.bindingGeneration};
       },identity);

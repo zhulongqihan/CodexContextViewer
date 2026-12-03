@@ -30,9 +30,47 @@ namespace ContextViewer.Identity
             "複製", "複製回覆", "複製程式碼", "朗讀", "顯示更多", "捲動到底部", "開始新對話"
         };
 
-        internal static string Project(string text, Action<int, int> lineSpan = null)
+        // Only paired, unambiguous inline styles are admitted. Verify that all
+        // resulting runs exactly reconstruct the ordinary projected source line.
+        private static readonly Regex InlineStyle = new Regex(@"\*\*(?<body>[^*]+?)\*\*|`(?<body>[^`]+?)`", RegexOptions.CultureInvariant);
+        private static readonly char[] OtherMarkup = { '*', '`', '_', '[', ']', '~', '<', '>' };
+
+        private static void InlineSpans(string raw, string rendered, int start, Action<int, int> report)
+        {
+            if (raw.IndexOf('\\') >= 0 || (raw.IndexOf("**", StringComparison.Ordinal) < 0 && raw.IndexOf('`') < 0)) return;
+            var runs = new List<string>();
+            int previous = 0;
+            foreach (Match mark in InlineStyle.Matches(raw))
+            {
+                runs.Add(raw.Substring(previous, mark.Index - previous));
+                runs.Add(mark.Groups["body"].Value);
+                previous = mark.Index + mark.Length;
+            }
+            if (runs.Count == 0) return;
+            runs.Add(raw.Substring(previous));
+            var spans = new List<Tuple<int, int>>();
+            int position = 0;
+            foreach (var run in runs)
+            {
+                if (run.IndexOfAny(OtherMarkup) >= 0) return;
+                var value = Regex.Replace(run.Trim(), @"\s+", " ");
+                if (value.Length == 0) continue;
+                if (position < rendered.Length && rendered[position] == ' ') position++;
+                if (position + value.Length > rendered.Length ||
+                    String.CompareOrdinal(rendered, position, value, 0, value.Length) != 0) return;
+                if (IsEvidence(value)) spans.Add(Tuple.Create(start + position, value.Length));
+                position += value.Length;
+            }
+            if (position == rendered.Length)
+                foreach (var span in spans) report(span.Item1, span.Item2);
+        }
+
+        internal static string Project(string text, Action<int, int> lineSpan = null, Action<int, int> inlineSpan = null)
         {
             var result = new StringBuilder();
+            // A partial Markdown parser cannot prove block structure inside fenced
+            // examples or HTML blocks. In those messages retain ordinary proofs.
+            bool simpleBlock = inlineSpan != null && !text.Contains("```") && !text.Contains("~~~") && !text.Contains("<");
             foreach (var source in text.Split(new[] { '\r', '\n', '\u2028', '\u2029' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 // Treat a delimiter that's visibly literal as another rendering
@@ -41,6 +79,7 @@ namespace ContextViewer.Identity
                 if (line.Length == 0 || line.StartsWith("```", StringComparison.Ordinal) ||
                     line.StartsWith("~~~", StringComparison.Ordinal) || Rule.IsMatch(line)) continue;
                 while (Prefix.IsMatch(line)) line = Prefix.Replace(line, "", 1).TrimStart();
+                var raw = line;
                 line = Link.Replace(line, "$1");
                 line = Emphasis.Replace(line, "$2");
                 line = line.Replace("`", "").Replace('|', ' ');
@@ -60,7 +99,13 @@ namespace ContextViewer.Identity
                     pendingSpace = false;
                 }
                 if (result.Length == body) result.Length = start;
-                else if (lineSpan != null) lineSpan(body, result.Length - body);
+                else
+                {
+                    if (lineSpan != null) lineSpan(body, result.Length - body);
+                    if (simpleBlock && !Char.IsWhiteSpace(source[0]) && source[0] != '>' &&
+                        source.IndexOf('\\') < 0 && source.IndexOf('&') < 0 && (raw.Contains("**") || raw.Contains("`")))
+                        InlineSpans(raw, result.ToString(body, result.Length - body), body, inlineSpan);
+                }
             }
             return result.ToString();
         }
@@ -95,11 +140,13 @@ namespace ContextViewer.Identity
         }
 
         private readonly Fingerprint[] windows;
+        private readonly HashSet<long> inlineSpans;
         internal int Length { get; private set; }
 
-        internal ViewportTextProof(HashAlgorithm hash, string text)
+        internal ViewportTextProof(HashAlgorithm hash, string text, HashSet<long> inlineSpans)
         {
             Length = text.Length;
+            this.inlineSpans = inlineSpans.Count == 0 ? null : inlineSpans;
             var buffer = NewBuffer();
             windows = new Fingerprint[Length - Units + 1];
             for (int offset = 0; offset < windows.Length; offset++)
@@ -113,6 +160,11 @@ namespace ContextViewer.Identity
             for (int i = 0; i < checks.Length; i++)
                 checks[i] = Compute(hash, buffer, text, CheckOffset(i, text.Length));
             return checks;
+        }
+
+        internal bool IsInlineSpan(int start, int length)
+        {
+            return inlineSpans != null && inlineSpans.Contains(((long)start << 32) | (uint)length);
         }
 
         internal bool Matches(int start, int length, Fingerprint[] checks)

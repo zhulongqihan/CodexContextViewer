@@ -260,7 +260,9 @@ namespace ContextViewer.Identity
         private static void IndexViewportText(ThreadState state, HashAlgorithm hash, string id, int message, string text)
         {
             var spans = new List<Tuple<int, int>>();
-            string projected = ViewportText.Project(text, (start, length) => spans.Add(Tuple.Create(start, length)));
+            var inlineSpans = new HashSet<long>();
+            string projected = ViewportText.Project(text, (start, length) => spans.Add(Tuple.Create(start, length)),
+                (start, length) => inlineSpans.Add(((long)start << 32) | (uint)length));
             if (projected.Length < ViewportText.MinimumLength) return;
             if (spans.Count > 1) spans.Add(Tuple.Create(0, projected.Length));
             foreach (var span in spans)
@@ -271,7 +273,7 @@ namespace ContextViewer.Identity
                         Id = id, Message = message, Start = span.Item1, End = span.Item1 + span.Item2, ExactViewportSpan = true
                     });
             }
-            var proof = new ViewportTextProof(hash, projected);
+            var proof = new ViewportTextProof(hash, projected, inlineSpans);
             for (int start = 0; start + ViewportText.AnchorLength <= projected.Length; start += ViewportText.AnchorStride)
             {
                 var key = ViewportText.WindowPrefix + Digest(hash, projected.Substring(start, ViewportText.AnchorLength));
@@ -454,6 +456,10 @@ namespace ContextViewer.Identity
             // later end cannot make any further ordered, disjoint match possible.
             Dictionary<string, Anchor> eligible = null;
             Dictionary<string, Anchor> verified = null;
+            // A short clip can reject a contradiction, but cannot resolve a collision
+            // between chats that contain the same independently proven fragments.
+            Dictionary<string, Anchor> strongCandidates = null;
+            var strongTexts = new HashSet<string>(StringComparer.Ordinal);
             var work = new MatchBudget();
             using (var hash = SHA256.Create())
             {
@@ -461,20 +467,33 @@ namespace ContextViewer.Identity
                 {
                     var next = new Dictionary<string, Anchor>(StringComparer.Ordinal);
                     var nextVerified = new Dictionary<string, Anchor>(StringComparer.Ordinal);
+                    var strong = observation.Line || observation.Text.Length >= ViewportText.MinimumUnmarkedSliceLength;
+                    var nextStrong = strong ? new Dictionary<string, Anchor>(StringComparer.Ordinal) : null;
                     foreach (var anchor in LocateViewport(hash, observation, work))
                     {
                         AdvanceViewportCandidate(eligible, next, anchor);
-                        if (anchor.ExactViewportSpan || observation.Line || observation.Text.Length >= ViewportText.MinimumUnmarkedSliceLength)
+                        if (strong) AdvanceViewportCandidate(strongCandidates, nextStrong, anchor);
+                        if (anchor.ExactViewportSpan || strong)
                             AdvanceViewportCandidate(verified, nextVerified, anchor);
                     }
                     if (work.Exhausted) return MatchResult.Unknown("viewport-match-budget-exceeded");
                     if (next.Count == 0) return MatchResult.Unknown("no-match");
                     eligible = next;
                     verified = nextVerified;
+                    if (strong)
+                    {
+                        strongTexts.Add(observation.Text);
+                        strongCandidates = nextStrong;
+                    }
                 }
             }
-            if (eligible.Count == 1 && !verified.ContainsKey(eligible.Keys.Single()))
-                return MatchResult.Unknown("viewport-slice-unproven", 1);
+            if (eligible.Count == 1)
+            {
+                var id = eligible.Keys.Single();
+                if (!verified.ContainsKey(id) &&
+                    !(strongTexts.Count >= 2 && strongCandidates.Count == 1 && strongCandidates.ContainsKey(id)))
+                    return MatchResult.Unknown("viewport-slice-unproven", 1);
+            }
             return Result(eligible.Keys.ToArray(), "segments");
         }
 
@@ -512,7 +531,8 @@ namespace ContextViewer.Identity
                 {
                     int start = anchor.Start - offset;
                     if (!tried.Add(Tuple.Create(anchor.Id, anchor.Message, start)) || !anchor.Proof.Matches(start, text.Length, checks)) continue;
-                    yield return new Anchor { Id = anchor.Id, Message = anchor.Message, Start = start, End = start + text.Length };
+                    yield return new Anchor { Id = anchor.Id, Message = anchor.Message, Start = start, End = start + text.Length,
+                            ExactViewportSpan = anchor.Proof.IsInlineSpan(start, text.Length) };
                 }
             }
         }

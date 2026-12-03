@@ -167,6 +167,43 @@ namespace ContextViewer.Identity
             string shortFirst = P.Substring(11, 27).Trim();
             string shortSecond = Q.Substring(9, 29).Trim();
             cases["viewport-proven-physical-lines-under-35-bind"] = viewport.Match(ViewportLines(shortFirst, shortSecond)).threadId == A;
+            const string runOne = "Arrival notice for north pier";
+            const string runTwo = "航班已到达，请带上证件前往候车区等候接驳班车";
+            var formattedRun = "**" + runOne + "** " + runTwo + " `port-east`";
+            var inlineIndex = new FingerprintIndex(1, true, new[] { Thread(A, Msg(formattedRun)) });
+            cases["viewport-complete-rendered-markdown-runs"] = inlineIndex.Match(Viewport(runOne, runTwo)).threadId == A;
+            cases["viewport-partial-markdown-run-stays-unproven"] =
+                inlineIndex.Match(Viewport(runOne.Substring(4), runTwo)).reason == "viewport-slice-unproven";
+            cases["viewport-plain-long-source-can-collide-with-markdown-runs"] = new FingerprintIndex(1, true, new[] {
+                Thread(A, Msg(formattedRun)), Thread(B, Msg("Earlier note: " + runOne + " / " + runTwo + " remains valid."))
+            }).Match(Viewport(runOne, runTwo)).candidateCount == 2;
+            cases["viewport-literal-fenced-markdown-cannot-prove-a-short-run"] =
+                new FingerprintIndex(1, true, new[] { Thread(A, Msg("```txt\n" + formattedRun + "\n```")) })
+                .Match(Viewport(runOne, runTwo)).reason == "viewport-slice-unproven";
+            cases["viewport-long-fence-does-not-close-on-inner-short-fence"] =
+                new FingerprintIndex(1, true, new[] { Thread(A, Msg("````md\n```\n" + formattedRun + "\n````")) })
+                .Match(Viewport(runOne, runTwo)).reason == "viewport-slice-unproven";
+            cases["viewport-indented-code-does-not-prove-rendered-runs"] =
+                new FingerprintIndex(1, true, new[] { Thread(A, Msg("    " + formattedRun)) })
+                .Match(Viewport(runOne, runTwo)).reason == "viewport-slice-unproven";
+            cases["viewport-escaped-markup-does-not-prove-rendered-runs"] =
+                new FingerprintIndex(1, true, new[] { Thread(A, Msg(formattedRun.Replace("*", "\\*"))) })
+                .Match(Viewport(runOne, runTwo)).reason == "viewport-slice-unproven";
+            var mixedViewport = new FingerprintIndex(1, true, new[] {
+                Thread(A, Msg(P), Msg(Q), Msg(R)), Thread(B, Msg(P), Msg(Q), Msg(S))
+            });
+            var mixed = Viewport(P, shortSecond, R);
+            cases["viewport-independent-strong-lines-with-compatible-short-slice"] = mixedViewport.Match(mixed).threadId == A;
+            cases["viewport-contradictory-short-slice-still-rejects"] =
+                mixedViewport.Match(Viewport(P, S.Substring(9, 28), R)).reason == "no-match";
+            var weakDiscriminator = new FingerprintIndex(1, true, new[] {
+                Thread(A, Msg(P), Msg(Q), Msg(R)), Thread(B, Msg(P), Msg(S), Msg(R))
+            });
+            cases["viewport-unproven-slice-cannot-break-a-strong-collision"] =
+                weakDiscriminator.Match(mixed).reason == "viewport-slice-unproven";
+            cases["viewport-one-repeated-strong-reading-is-not-two-proofs"] = new FingerprintIndex(1, true, new[] {
+                Thread(A, Msg(P), Msg(Q), Msg(P))
+            }).Match(Viewport(P, shortSecond, P)).reason == "viewport-slice-unproven";
             cases["viewport-unproven-short-slices-cannot-bind"] = viewport.Match(Viewport(shortFirst, shortSecond)).reason == "viewport-slice-unproven";
             cases["viewport-physical-lines-with-source-overlap-cannot-bind"] = viewport.Match(ViewportLines(P.Substring(6, 28), P.Substring(20, 29))).reason == "no-match";
             cases["viewport-short-line-must-verify-both-clipped-edges"] = viewport.Match(ViewportLines("Z" + shortFirst.Substring(1), shortSecond)).reason == "no-match" &&

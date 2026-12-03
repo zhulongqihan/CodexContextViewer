@@ -6,6 +6,9 @@ const messages = {
   empty: ['还没有本地会话记录，发一条消息后再试','還沒有本機對話記錄，傳送一則訊息後再試','No local chat records yet. Send a message in Codex, then try again.','暂无记录','暫無記錄','No records','retry'],
   partial: ['部分会话记录读不全，可手动选择当前对话','部分對話記錄讀不完整，可手動選擇目前對話','Some chat records are incomplete. Select the current chat.','记录不全','記錄不全','Incomplete','choose'],
   identifying: ['正在识别当前对话','正在辨識目前對話','Identifying this chat','识别中','辨識中','Identifying','choose'],
+  unmatched: ['当前消息还没匹配到本地会话，可选择当前对话','目前的訊息尚未配對到本機對話，可選擇目前對話','No local chat matches the visible messages yet. You can choose the chat.','未匹配','未配對','No match','choose'],
+  insufficient: ['当前可见的文字不足以确认对话，可滚动到较长的消息','目前可見的文字不足以確認對話，可捲動到較長的訊息','Scroll to a longer message to help identify this chat.','文字不足','文字不足','More text','choose'],
+  viewport: ['暂时读不到聊天正文，可切回聊天或选择会话','暫時讀不到對話內容，可切回聊天或選擇對話','The chat text is unavailable. Return to the chat or choose it manually.','未读到正文','未讀到內文','No text','choose'],
   ambiguous: ['发现相似对话','找到相似對話','Found similar chats','相似对话','相似對話','Similar chats','choose'],
   timeout: ['识别超时，可重试或选择会话','辨識逾時，可重試或選擇對話','Identification timed out','已超时','已逾時','Timed out','retry'],
   unavailable: ['暂时读不到本地会话记录','暫時讀不到本機對話記錄','Local chat records unavailable','读取失败','讀取失敗','Unavailable','retry'],
@@ -31,6 +34,9 @@ function stateOf(snapshot, identity) {
   if (reason === 'pin-verification-pending' || identity.pinTarget) return 'pinning';
   if (/ambiguous|not-unique|multiple-match/.test(reason)) return 'ambiguous';
   if (/timeout|budget-exceeded/.test(reason)) return 'timeout';
+  if (reason === 'no-match') return 'unmatched';
+  if (['uia-insufficient-visible-fragments','insufficient-evidence','viewport-slice-unproven'].includes(reason)) return 'insufficient';
+  if (['uia-chat-viewport-unproven','uia-text-provider-unavailable','no-confirmed-body'].includes(reason)) return 'viewport';
   if (reason === 'candidate-record-unavailable') return 'partial';
   if (reason === 'no-local-session-records') return 'empty';
   if (/coverage-incomplete|indexing/.test(reason) || identity.status === 'indexing') return 'indexing';

@@ -971,6 +971,18 @@ fn record_probe(
     }));
 }
 
+fn worker_wait(live: bool, collector: Option<&Collector>, helper_needs_active_batch: bool) -> Duration {
+    // Only a fully readable catalog and an acknowledged batch guarantee progress
+    // without waiting for a filesystem change or restarting the helper.
+    if live && helper_needs_active_batch && collector.is_some_and(Collector::active_coverage_complete) {
+        Duration::ZERO
+    } else if live && collector.is_none_or(Collector::active_seeding_pending) {
+        Duration::from_millis(30)
+    } else {
+        Duration::from_millis(160)
+    }
+}
+
 fn loop_worker(
     state: Arc<Mutex<ServiceState>>,
     wake: Receiver<()>,
@@ -994,9 +1006,10 @@ fn loop_worker(
     let mut catalog_revision = None;
     let mut analytics_revision = None;
     let mut last_analytics = None::<Instant>;
+    let mut helper_needs_active_batch = false;
     loop {
-        let seeding = live && collector.as_ref().is_none_or(Collector::active_seeding_pending);
-        let _ = wake.recv_timeout(Duration::from_millis(if seeding { 30 } else { 160 }));
+        let wait = worker_wait(live, collector.as_ref(), std::mem::take(&mut helper_needs_active_batch));
+        let _ = wake.recv_timeout(wait);
         let (refresh, statistics_epoch) = {
             let mut state = state.lock().expect("service state");
             if state.stopping {
@@ -1070,6 +1083,7 @@ fn loop_worker(
                 collector.replay_fingerprints();
             }
         }
+        helper_needs_active_batch = matches!(indexed, Some((_, false)));
         let candidate_wait_reason = indexed.filter(|(_, ready)| !ready).map(|_| {
             if live { live_candidate_wait_reason(collector) } else { "candidate-coverage-incomplete" }
         });
@@ -1267,11 +1281,14 @@ mod tests {
         collector.rescan_next_refresh();
         collector.refresh().unwrap();
         let unreadable = live_candidate_wait_reason(&collector);
+        assert!(!worker_wait(true, Some(&collector), true).is_zero(), "unreadable sources must not busy-loop");
         drop(collector);
         std::fs::write(&file, metadata).unwrap();
         let mut collector = Collector::open_live(root.clone()).unwrap();
         collector.refresh().unwrap();
         let waiting_for_helper = live_candidate_wait_reason(&collector);
+        assert_eq!(worker_wait(true, Some(&collector), true), Duration::ZERO, "the next prepared active batch must run immediately");
+        assert!(!worker_wait(true, Some(&collector), false).is_zero(), "acknowledged or unavailable helpers wait for new work");
         drop(collector);
         std::fs::remove_file(file).unwrap();
         std::fs::remove_dir(sessions).unwrap();

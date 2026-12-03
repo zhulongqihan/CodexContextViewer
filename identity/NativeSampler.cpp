@@ -8,6 +8,7 @@
 #include <cwctype>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace {
 using Microsoft::WRL::ComPtr;
@@ -40,6 +41,7 @@ struct UiaClient {
     ComPtr<IUIAutomationTreeWalker> documents;
     ComPtr<IUIAutomationTreeWalker> scope;
     ComPtr<IUIAutomationCacheRequest> hitCache;
+    ComPtr<IUIAutomationCondition> mainRole, visibleText;
 
     bool Ensure() {
         if (api) return true;
@@ -68,9 +70,18 @@ struct UiaClient {
             return condition;
         };
 
+        ready.mainRole = role(L"main");
+        auto textType = control(UIA_TextControlTypeId);
+        VARIANT visible{};
+        visible.vt = VT_BOOL;
+        visible.boolVal = VARIANT_FALSE;
+        ComPtr<IUIAutomationCondition> onscreen;
+        if (!ready.mainRole || !textType ||
+            FAILED(ready.api->CreatePropertyCondition(UIA_IsOffscreenPropertyId, visible, &onscreen)) ||
+            FAILED(ready.api->CreateAndCondition(textType.Get(), onscreen.Get(), &ready.visibleText))) return false;
         auto documentCondition = control(UIA_DocumentControlTypeId);
         const std::array<ComPtr<IUIAutomationCondition>, 12> scopeBoundaries{
-            role(L"main"),
+            ready.mainRole,
             control(UIA_EditControlTypeId), control(UIA_ToolBarControlTypeId), control(UIA_ButtonControlTypeId),
             control(UIA_MenuControlTypeId), role(L"textbox"), role(L"navigation"), role(L"dialog"),
             role(L"complementary"), role(L"status"), role(L"toolbar"), role(L"menu")
@@ -142,6 +153,37 @@ bool IsPointInWindow(HWND host, POINT point) {
 
 bool Contains(RECT box, POINT point) {
     return point.x >= box.left && point.x < box.right && point.y >= box.top && point.y < box.bottom;
+}
+
+bool AdjacentInlineBoxes(RECT a, RECT b) {
+    const LONG overlap = (std::min)(a.bottom, b.bottom) - (std::max)(a.top, b.top);
+    return overlap > 0 && overlap * 4 >= (std::max)(a.bottom-a.top, b.bottom-b.top) * 3 &&
+        b.left >= a.right - 2 && b.left <= a.right + 2;
+}
+
+bool LeafSamplePoint(RECT leaf, RECT viewport, POINT& point) {
+    RECT visible{};
+    if (!IntersectRect(&visible, &leaf, &viewport)) return false;
+    point = {visible.left + (visible.right - visible.left) / 2, visible.top + (visible.bottom - visible.top) / 2};
+    return true;
+}
+
+// Chromium may return an enclosing layout group even over a real text range.
+// Only accept that group if it is on this leaf's own path to the proven document.
+bool HitOnLeafPath(UiaClient& uia, IUIAutomationElement* hit, IUIAutomationElement* leaf,
+    IUIAutomationElement* document, ULONGLONG deadline) {
+    if (SameElement(uia, hit, leaf) || SameElement(uia, hit, document)) return true;
+    if (GetTickCount64() >= deadline) return false;
+    VARIANT id{};
+    id.vt = VT_ARRAY | VT_I4;
+    if (FAILED(hit->GetRuntimeId(&id.parray)) || !id.parray) return false;
+    ComPtr<IUIAutomationCondition> exactHit;
+    auto hr = uia.api->CreatePropertyCondition(UIA_RuntimeIdPropertyId, id, &exactHit);
+    VariantClear(&id);
+    ComPtr<IUIAutomationTreeWalker> path;
+    ComPtr<IUIAutomationElement> ancestor;
+    return SUCCEEDED(hr) && SUCCEEDED(uia.api->CreateTreeWalker(exactHit.Get(), &path)) &&
+        SUCCEEDED(path->NormalizeElement(leaf, &ancestor)) && SameElement(uia, ancestor.Get(), hit);
 }
 
 bool IsVisibleHit(IUIAutomationElement* hit, DWORD pid, POINT point) {
@@ -222,14 +264,14 @@ void ForEachPositionedLine(IUIAutomationTextRange* leaf, RECT viewport, const PO
     }
 }
 
-std::wstring Text(IUIAutomationTextRange* range) {
+std::wstring Text(IUIAutomationTextRange* range, bool inlinePiece = false) {
     BSTR text = nullptr;
     std::wstring value;
     if (SUCCEEDED(range->GetText(PartCapacity, &text)) && text && SysStringLen(text) <= MaxUnits)
         value.assign(text, SysStringLen(text));
     SysFreeString(text);
     if (value.find_first_of(L"\uFFFC\u0000", 0, 2) != std::wstring::npos ||
-        std::count_if(value.begin(), value.end(), [](wchar_t ch) { return !iswspace(ch); }) < MinSubstantiveUnits) return {};
+        std::count_if(value.begin(), value.end(), [](wchar_t ch) { return !iswspace(ch); }) < (inlinePiece ? 1 : MinSubstantiveUnits)) return {};
     return value;
 }
 
@@ -278,7 +320,29 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
     RECT viewport{};
     const RECT lane{hostBounds.left, hostBounds.top + height * 16 / 100,
                     hostBounds.right, hostBounds.top + height * 83 / 100};
+    // A sparse chat may leave all fixed points on layout containers. Resolve
+    // its unique main from the host renderer before asking the screen for hits.
+    if (rendererDoc) {
+        ComPtr<IUIAutomationElementArray> mains;
+        int n = 0;
+        if (SUCCEEDED(rendererDoc->FindAll(TreeScope_Descendants, uia.mainRole.Get(), &mains)) && mains &&
+            SUCCEEDED(mains->get_Length(&n))) {
+            if (n > 1) return ViewportUnproven;
+            ComPtr<IUIAutomationElement> found;
+            if (n == 1 && SUCCEEDED(mains->GetElement(0, &found)) && found &&
+                SUCCEEDED(found->get_CurrentBoundingRectangle(&mainBounds)) && IntersectRect(&viewport, &lane, &mainBounds)) {
+                main = std::move(found);
+                // The fixed chat header has a logical height. A percentage of a
+                // tall window discarded entire visible replies near the top.
+                RECT chatBody = mainBounds;
+                chatBody.top += MulDiv(64, GetDpiForWindow(host), 96);
+                chatBody.bottom = (std::min)(chatBody.bottom, lane.bottom);
+                if (!IntersectRect(&viewport, &hostBounds, &chatBody)) return ViewportUnproven;
+            }
+        }
+    }
     for (POINT location : MainSearchPoints) {
+        if (main) break;
         if (GetTickCount64() >= deadline) return BudgetExceeded;
         const auto point = PointIn(hostBounds, location);
         if (!IsPointInWindow(host, point)) continue;
@@ -301,90 +365,179 @@ Result Read(HWND host, DWORD pid, int budgetMs, wchar_t* output, int* lengths, i
         std::copy(content.begin(), content.end(), output + count * PartCapacity);
         lengths[count++] = static_cast<int>(content.size());
     };
-    for (POINT location : SamplePoints) {
-        if (GetTickCount64() >= deadline) return BudgetExceeded;
-        const auto point = PointIn(viewport, location);
-        if (!IsPointInWindow(host, point)) continue;
-        ++stats[0];
-        ComPtr<IUIAutomationElement> hit;
-        CONTROLTYPEID hitType = 0;
-        if (FAILED(uia.api->ElementFromPointBuildCache(point, uia.hitCache.Get(), &hit)) || !hit ||
-            FAILED(hit->get_CachedControlType(&hitType)) || hitType != UIA_TextControlTypeId ||
-            !IsVisibleHit(hit.Get(), pid, point)) continue;
-        ++stats[1];
-        ComPtr<IUIAutomationElement> hitMain;
-        if (FAILED(uia.scope->NormalizeElement(hit.Get(), &hitMain)) || !hitMain || !IsMainRegion(hitMain.Get())) continue;
-        ++stats[2];
-        if (!SameElement(uia, main.Get(), hitMain.Get())) return ViewportUnproven;
-        if (!Contains(viewport, point) || !IsPointInWindow(host, point)) continue;
-        ++stats[3];
-
-        ComPtr<IUIAutomationTextRange> leaf;
-        if (FAILED(pattern->RangeFromChild(hit.Get(), &leaf)) || !leaf) continue;
-        ++stats[4];
-        ComPtr<IUIAutomationTextRange> selected;
-        bool line = false;
-        if (rendererDoc) {
-            // The current Desktop provider's Document RangeFromPoint can return
-            // only an embedded-object marker. Use its hit text leaf when it is
-            // already entirely in view, or verify a clipped line against it.
-            ComPtr<IUIAutomationTextRange> pointLine;
-            if (SUCCEEDED(pattern->RangeFromPoint(point, &pointLine)) && pointLine &&
-                SUCCEEDED(pointLine->ExpandToEnclosingUnit(TextUnit_Line)) &&
-                Within(pointLine.Get(), leaf.Get()) && RangeInside(pointLine.Get(), viewport, &point)) {
-                selected = pointLine;
-                line = true;
-            }
-        }
-        if (!selected && RangeInside(leaf.Get(), viewport)) selected = leaf;
-        if (!selected) ForEachPositionedLine(leaf.Get(), viewport, &point, deadline, [&](const auto& visible) {
-            selected = visible;
-            line = true;
-            return false;
-        });
-        if (!selected) continue;
-        ++stats[5];
-        if (previous) {
-            BOOL same = FALSE;
-            int order = 0;
-            if (FAILED(previous->Compare(selected.Get(), &same))) return RangeOrderUnproven;
-            if (same) continue;
-            if (FAILED(previous->CompareEndpoints(TextPatternRangeEndpoint_End, selected.Get(),
-                    TextPatternRangeEndpoint_Start, &order)) || order > 0) return RangeOrderUnproven;
-        }
-        const auto content = Text(selected.Get());
-        if (content.empty()) continue;
-        ++stats[6];
-        if (count == 0) firstLeaf = leaf;
-        store(content, line);
-        previous = selected;
-        if (count >= TargetParts) break;
+    ComPtr<IUIAutomationElementArray> leaves;
+    int totalLeaves = 0;
+    if (rendererDoc && SUCCEEDED(main->FindAllBuildCache(TreeScope_Descendants, uia.visibleText.Get(),
+        uia.hitCache.Get(), &leaves)) && leaves) {
+        leaves->get_Length(&totalLeaves);
     }
-    if (GetTickCount64() >= deadline) return BudgetExceeded;
-    if (stats[0] == 0) return ViewportUnproven;
-    if (count == 1 && firstLeaf) {
-        // A single point can land inside a wrapped paragraph. Use two provider
-        // line ranges only if their endpoints and visible geometry prove two
-        // separate portions. The matcher still demands their ordered uniqueness.
+    struct LeafCandidate { LONG width; int order; POINT point; ComPtr<IUIAutomationElement> element; RECT box; };
+    std::vector<LeafCandidate> positioned;
+    if (totalLeaves > 0 && totalLeaves <= 512) {
+        for (int i = 0; i < totalLeaves; ++i) {
+            ComPtr<IUIAutomationElement> element;
+            RECT box{};
+            POINT point{};
+            if (SUCCEEDED(leaves->GetElement(i, &element)) && element &&
+                SUCCEEDED(element->get_CachedBoundingRectangle(&box)) && LeafSamplePoint(box, viewport, point))
+                positioned.push_back({box.right - box.left, i, point, std::move(element), box});
+        }
+        // Prefer substantial text over the many inline labels of a rendered table.
+        // Restore provider order before extracting any ranges.
+        if (positioned.size() > 6) {
+            std::vector<LeafCandidate> ranked = positioned;
+            std::stable_sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b){ return a.width > b.width; });
+            ranked.resize(6);
+            std::vector<LeafCandidate> selected;
+            for (const auto& leaf : positioned) {
+                const bool wanted = std::any_of(ranked.begin(), ranked.end(), [&](const auto& seed) {
+                    return leaf.order == seed.order ||
+                        (leaf.order + 1 == seed.order && AdjacentInlineBoxes(leaf.box, seed.box)) ||
+                        (seed.order + 1 == leaf.order && AdjacentInlineBoxes(seed.box, leaf.box));
+                });
+                if (wanted) selected.push_back(leaf);
+            }
+            positioned = std::move(selected);
+        }
+    }
+    ComPtr<IUIAutomationElement> confirmedCover;
+    for (int pass = positioned.empty() ? 1 : 0; pass < 2 && count < 2; ++pass) {
         count = 0;
         lineMask = 0;
         previous.Reset();
-        bool orderProven = true;
-        ForEachPositionedLine(firstLeaf.Get(), viewport, nullptr, deadline, [&](const auto& visible) {
-            const auto content = Text(visible.Get());
-            if (content.empty()) return true;
-            if (previous) {
-                int order = 0;
-                orderProven = SUCCEEDED(previous->CompareEndpoints(TextPatternRangeEndpoint_End, visible.Get(),
-                    TextPatternRangeEndpoint_Start, &order)) && order <= 0;
-                if (!orderProven) return false;
+        firstLeaf.Reset();
+        const bool candidates = pass == 0;
+        if (!candidates && !IntersectRect(&viewport, &lane, &mainBounds)) return ViewportUnproven;
+        std::wstring pendingText;
+        ComPtr<IUIAutomationTextRange> pendingLeaf;
+        RECT previousBox{};
+        int previousOrder = -2;
+        bool pendingLine = false;
+        auto flush = [&]() {
+            if (std::count_if(pendingText.begin(), pendingText.end(), [](wchar_t ch) { return !iswspace(ch); }) >= MinSubstantiveUnits) {
+                if (count == 0) firstLeaf = pendingLeaf;
+                store(pendingText, pendingLine);
+                ++stats[6];
             }
-            store(content, true);
-            previous = visible;
-            return count < 2;
-        });
-        if (!orderProven) return RangeOrderUnproven;
+            pendingText.clear();
+        };
+        for (size_t i = 0; i < (candidates ? positioned.size() : SamplePoints.size()); ++i) {
+            if (GetTickCount64() >= deadline) return BudgetExceeded;
+            POINT point = candidates ? positioned[i].point : PointIn(viewport, SamplePoints[i]);
+            ComPtr<IUIAutomationElement> hit;
+            if (candidates) hit = positioned[i].element;
+            if (!IsPointInWindow(host, point)) continue;
+            ++stats[0];
+            ComPtr<IUIAutomationElement> top;
+            if (FAILED(uia.api->ElementFromPointBuildCache(point, uia.hitCache.Get(), &top)) || !top ||
+                !IsVisibleHit(top.Get(), pid, point)) continue;
+            if (!hit) hit = top;
+            CONTROLTYPEID hitType = 0;
+            if (FAILED(hit->get_CachedControlType(&hitType)) || hitType != UIA_TextControlTypeId ||
+                !IsVisibleHit(hit.Get(), pid, point)) continue;
+            ++stats[1];
+            ComPtr<IUIAutomationElement> hitMain;
+            if (FAILED(uia.scope->NormalizeElement(hit.Get(), &hitMain)) || !hitMain) continue;
+            if (!SameElement(uia, main.Get(), hitMain.Get())) {
+                if (IsMainRegion(hitMain.Get())) return ViewportUnproven;
+                continue;
+            }
+            ++stats[2];
+            if (candidates && !SameElement(uia, top.Get(), confirmedCover.Get())) {
+                if (HitOnLeafPath(uia, top.Get(), main.Get(), document.Get(), deadline))
+                    confirmedCover = top;
+                else if (!HitOnLeafPath(uia, top.Get(), hit.Get(), document.Get(), deadline)) continue;
+            }
+            if (!Contains(viewport, point) || !IsPointInWindow(host, point)) continue;
+            ++stats[3];
+
+            ComPtr<IUIAutomationTextRange> leaf;
+            if (FAILED(pattern->RangeFromChild(hit.Get(), &leaf)) || !leaf) continue;
+            ++stats[4];
+            ComPtr<IUIAutomationTextRange> selected;
+            bool line = false;
+            if (candidates && RangeInside(leaf.Get(), viewport)) selected = leaf;
+            if (!selected && rendererDoc) {
+                // The current Desktop provider's Document RangeFromPoint can return
+                // only an embedded-object marker. Use its hit text leaf when it is
+                // already entirely in view, or verify a clipped line against it.
+                ComPtr<IUIAutomationTextRange> pointLine;
+                if (SUCCEEDED(pattern->RangeFromPoint(point, &pointLine)) && pointLine &&
+                    SUCCEEDED(pointLine->ExpandToEnclosingUnit(TextUnit_Line)) &&
+                    Within(pointLine.Get(), leaf.Get()) && RangeInside(pointLine.Get(), viewport, &point)) {
+                    selected = pointLine;
+                    line = true;
+                }
+            }
+            if (!selected && !candidates && RangeInside(leaf.Get(), viewport)) selected = leaf;
+            if (!selected) ForEachPositionedLine(leaf.Get(), viewport, &point, deadline, [&](const auto& visible) {
+                selected = visible;
+                line = true;
+                return false;
+            });
+            if (!selected) continue;
+            ++stats[5];
+            const bool wholeLeaf = candidates && selected.Get() == leaf.Get();
+            auto piece = Text(selected.Get(), wholeLeaf);
+            if (piece.empty()) continue;
+            int order = -1;
+            if (previous) {
+                BOOL same = FALSE;
+                if (FAILED(previous->Compare(selected.Get(), &same))) return RangeOrderUnproven;
+                if (same) continue;
+                if (FAILED(previous->CompareEndpoints(TextPatternRangeEndpoint_End, selected.Get(),
+                        TextPatternRangeEndpoint_Start, &order)) || order > 0) return RangeOrderUnproven;
+            }
+            // Markdown emphasis and links split a single visible row into short
+            // text leaves. Merge only consecutive, validated ranges with no gap.
+            if (wholeLeaf && order == 0 && previousOrder + 1 == positioned[i].order &&
+                AdjacentInlineBoxes(previousBox, positioned[i].box) && pendingText.size() + piece.size() <= MaxUnits) {
+                pendingText += piece;
+                pendingLine = false;
+                pendingLeaf.Reset();
+            } else {
+                flush();
+                if (count == TargetParts) break;
+                pendingText = std::move(piece);
+                pendingLine = line;
+                pendingLeaf = leaf;
+            }
+            previous = selected;
+            previousOrder = wholeLeaf ? positioned[i].order : -2;
+            if (wholeLeaf) previousBox = positioned[i].box;
+            if (!candidates) {
+                flush();
+                if (count == TargetParts) break;
+            }
+        }
+        flush();
+
+        if (count == 1 && firstLeaf) {
+            // A single point can land inside a wrapped paragraph. Use two provider
+            // line ranges only if their endpoints and visible geometry prove two
+            // separate portions. The matcher still demands their ordered uniqueness.
+            count = 0;
+            lineMask = 0;
+            previous.Reset();
+            bool orderProven = true;
+            ForEachPositionedLine(firstLeaf.Get(), viewport, nullptr, deadline, [&](const auto& visible) {
+                const auto content = Text(visible.Get());
+                if (content.empty()) return true;
+                if (previous) {
+                    int order = 0;
+                    orderProven = SUCCEEDED(previous->CompareEndpoints(TextPatternRangeEndpoint_End, visible.Get(),
+                        TextPatternRangeEndpoint_Start, &order)) && order <= 0;
+                    if (!orderProven) return false;
+                }
+                store(content, true);
+                previous = visible;
+                return count < 2;
+            });
+            if (!orderProven) return RangeOrderUnproven;
+        }
     }
+    if (GetTickCount64() >= deadline) return BudgetExceeded;
+    if (stats[0] == 0) return ViewportUnproven;
     if (count < 2) return InsufficientParts;
     RECT current{}, currentMain{};
     if (!GetWindowRect(host, &current) || !EqualRect(&current, &hostBounds) ||

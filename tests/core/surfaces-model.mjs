@@ -55,6 +55,10 @@ for (const [reason, expected, action] of [
   ["identity-verification-pending", "identifying", "choose"],
   ["no-local-session-records", "empty", "retry"],
   ["candidate-record-unavailable", "partial", "choose"],
+  ["no-match", "unmatched", "choose"],
+  ["uia-insufficient-visible-fragments", "insufficient", "choose"],
+  ["viewport-slice-unproven", "insufficient", "choose"],
+  ["uia-chat-viewport-unproven", "viewport", "choose"],
   ["candidate-coverage-incomplete", "indexing", "choose"],
 ]) {
   const state = { collectionStatus:"indexing", identity:{...identity,status:"unknown",reason} };
