@@ -164,6 +164,12 @@ pub struct SessionSnapshot {
     pub fingerprint_epoch: u64,
 }
 
+pub struct QuotaReadings<'a> {
+    pub windows: Vec<QuotaSnapshot>,
+    pub sampled_at: Option<&'a str>,
+    pub plan_type: Option<&'a str>,
+}
+
 impl SessionSnapshot {
     pub fn project_label(&self) -> Option<String> {
         self.activity.cwd.as_deref().and_then(|cwd| Path::new(cwd).file_name())
@@ -552,12 +558,17 @@ impl Tail {
                 .then_some(snapshot)
             })
             .collect();
-        if !quota.is_empty() && is_current(self.snapshot.quota_sampled_at.as_deref(), timestamp) {
-            let mut merged = quota;
-            let updated_pools = merged.iter().map(|window| window.pool.clone()).collect::<BTreeSet<_>>();
-            merged.extend(self.snapshot.quota.drain(..).filter(|prior| !updated_pools.contains(&prior.pool)));
-            merged.truncate(32);
-            self.snapshot.quota = merged;
+        let Some(first) = quota.first() else { return };
+        let pool = first.pool.clone();
+        let previous = self.snapshot.quota.iter().find(|row| row.pool == pool);
+        if !is_current(previous.and_then(|row| row.sampled_at.as_deref()), timestamp) {
+            return;
+        }
+        let mut merged = quota;
+        merged.extend(self.snapshot.quota.drain(..).filter(|prior| prior.pool != pool));
+        merged.truncate(32);
+        self.snapshot.quota = merged;
+        if is_current(self.snapshot.quota_sampled_at.as_deref(), timestamp) {
             self.snapshot.quota_sampled_at = timestamp.map(str::to_owned);
             self.snapshot.quota_plan_type =
                 activity::identifier(&rate_limits["plan_type"]).map(str::to_owned);
@@ -858,29 +869,34 @@ impl Collector {
         activity::local_analytics(self.sessions(), self.coverage_complete(), true)
     }
 
-    pub fn latest_account_quota<'a>(&'a self, current: &'a SessionSnapshot) -> &'a SessionSnapshot {
-        let Some(account) = current.activity.account_id.as_deref() else {
-            return current;
-        };
-        self.sessions()
-            .filter(|session| {
-                session.activity.account_id.as_deref() == Some(account)
-                    && session.quota_sampled_at.is_some()
-                    && session
-                        .quota
-                        .iter()
-                        .any(|window| window.pool.as_deref() == Some("codex"))
-            })
-            .fold(current, |latest, candidate| {
-                if is_current(
-                    latest.quota_sampled_at.as_deref(),
-                    candidate.quota_sampled_at.as_deref(),
-                ) {
-                    candidate
-                } else {
-                    latest
+    pub fn latest_account_quota<'a>(&'a self, current: &'a SessionSnapshot) -> QuotaReadings<'a> {
+        fn codex_stamp(session: &SessionSnapshot) -> Option<&str> {
+            session.quota.iter().find(|row| row.pool.as_deref() == Some("codex"))
+                .and_then(|row| row.sampled_at.as_deref())
+        }
+
+        let mut source = current;
+        let mut latest = codex_stamp(current);
+        if let Some(account) = current.activity.account_id.as_deref() {
+            for session in self.sessions().filter(|s| s.activity.account_id.as_deref() == Some(account)) {
+                let stamp = codex_stamp(session);
+                if activity::compare_at(stamp, latest).is_gt() {
+                    source = session;
+                    latest = stamp;
                 }
-            })
+            }
+        }
+        // Only the Codex pool can be shared across verified same-account chats.
+        // Replacing the whole pool also withdraws periods absent from its latest report.
+        let windows = source.quota.iter().filter(|row| row.pool.as_deref() == Some("codex"))
+            .chain(current.quota.iter().filter(|row| row.pool.as_deref() != Some("codex")))
+            .cloned().collect();
+        let (sampled_at, plan_type) = if activity::compare_at(latest, current.quota_sampled_at.as_deref()).is_gt() {
+            (latest, source.quota_plan_type.as_deref())
+        } else {
+            (current.quota_sampled_at.as_deref(), current.quota_plan_type.as_deref())
+        };
+        QuotaReadings { windows, sampled_at, plan_type }
     }
 
     pub fn rescan_next_refresh(&mut self) {

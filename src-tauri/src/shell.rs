@@ -575,6 +575,7 @@ fn daily_host<'a>(views: &'a [HostView], foreground: isize, owned_host: Option<i
 
 fn daily_identity_focus(slot: &Slot, host: isize, foreground: isize) -> bool {
     foreground != 0 && (foreground == host
+        || foreground == slot.bar.window
         || (slot.panel_open && foreground == slot.panel.window)
         || ((slot.expanded || slot.native_drag.is_some()) && foreground == slot.orb.window)
         || current_dock_focus(slot, foreground))
@@ -1442,7 +1443,11 @@ fn open_panel_action(app: &AppHandle, label: &str, route: Option<&'static str>) 
         let old_state = slot.view_state.clone();
         let old_handoff = slot.handoff_surface;
         slot.handoff_surface = None;
-        if let Some(route) = route {
+        if route == Some("choose-chat") {
+            slot.route = "context";
+            slot.view_state = json!({"clickSource":"choose-chat","openedAt":unix_millis()});
+            slot.handoff_surface = Some("panel");
+        } else if let Some(route) = route {
             slot.route = route;
         } else if let Some(saved) = slot.surface_states.get("panel") {
             if let Some(route) = saved.route { slot.route = route; }
@@ -1886,6 +1891,31 @@ fn gate_search_sessions(window: WebviewWindow, shared: State<'_, Shared>, query:
 }
 
 #[tauri::command]
+fn gate_quick_match(window: WebviewWindow, app: AppHandle, shared: State<'_, Shared>, expected_generation: u64) -> Result<u64, String> {
+    let label = window.label();
+    let alias = alias_for(label);
+    let generation = {
+        let mut session = shared.session.lock().unwrap();
+        if session.mode != Mode::Daily { return Err("daily-mode-required".into()); }
+        let slot = session.slots.get_mut(alias).ok_or("unknown-surface")?;
+        let host = slot.host.as_ref().filter(|_| slot.usable.is_some()).ok_or("no-confirmed-codex-window")?;
+        let foreground = unsafe { GetForegroundWindow() } as isize;
+        let active = (label.starts_with("bar-") && visibility(slot.bar) && (foreground == host.hwnd || foreground == slot.bar.window))
+            || (label.starts_with("panel-") && slot.panel_open && visibility(slot.panel) && foreground == slot.panel.window);
+        if !active { return Err("viewer-not-active".into()); }
+        if slot.binding_generation != expected_generation { return Err("window-scope-changed".into()); }
+        let generation = shared.services.quick_match(host, expected_generation)?;
+        if generation == expected_generation { return Ok(generation); }
+        slot.binding_generation = generation;
+        let began = session.began;
+        record_invalidation(&mut session.metrics, alias, generation, "quick-match", began);
+        generation
+    };
+    notify_invalidations(&app, vec![(alias.to_owned(), generation)]);
+    Ok(generation)
+}
+
+#[tauri::command]
 fn gate_refresh(shared: State<'_, Shared>) { shared.services.refresh(); }
 
 #[tauri::command]
@@ -2203,7 +2233,7 @@ fn focus_panel(app: &AppHandle, alias: &str) {
 
 #[tauri::command]
 async fn gate_navigate(window: WebviewWindow, app: AppHandle, route: String) -> Result<(), String> {
-    let route = ["context", "quota", "tokens", "speed", "models", "requests", "cli", "settings", "more", "orb-menu", "history", "cache"]
+    let route = ["context", "quota", "tokens", "speed", "models", "requests", "cli", "settings", "more", "orb-menu", "history", "cache", "choose-chat"]
         .into_iter().find(|&allowed| allowed == route).ok_or("unknown-route")?;
     dispatch_ui(app, move |ui| {
         if ui.state::<Shared>().session.lock().unwrap().mode != Mode::Daily {
@@ -2694,7 +2724,7 @@ pub fn run(options: Options, per_monitor_v2: bool) -> Result<(), Box<dyn Error>>
             analytics_settings: Mutex::new(if mode == Mode::Daily && !integration { crate::m3_settings::read() } else { Value::Null }),
             integration_targets: integration_targets.clone() })
         .invoke_handler(tauri::generate_handler![gate_snapshot, gate_action, gate_orb_label, gate_rendered, gate_pin, gate_unpin,
-            gate_navigate, gate_preferences, gate_pin_recent, gate_search_sessions, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
+            gate_navigate, gate_preferences, gate_pin_recent, gate_search_sessions, gate_quick_match, gate_refresh, gate_paste_link, gate_cli_info, gate_cli_launch,
             gate_control_snapshot, gate_control_action, gate_surface_state,
             gate_m3_snapshot, gate_m3_analytics, gate_m3_archive_preview, gate_m3_action, gate_m3_fixture_ack, release_state, release_action])
         .setup(move |app| {

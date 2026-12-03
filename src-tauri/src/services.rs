@@ -46,6 +46,7 @@ struct ServiceWorker {
 #[derive(Default)]
 struct ServiceState {
     slots: BTreeMap<String, Slot>,
+    quick_request: Option<(String, u64)>,
     enabled: bool,
     stopping: bool,
     identity_probes: Vec<Value>,
@@ -70,8 +71,14 @@ struct ServiceState {
 
 impl ServiceState {
     fn active_requests(&self) -> Vec<Request> {
-        self.slots.values().filter(|slot| slot.seen.is_some_and(|seen| seen.elapsed() < Duration::from_secs(2)))
-            .map(|slot| slot.request.clone()).collect()
+        let mut requests: Vec<_> = self.slots.values().filter(|slot| slot.seen.is_some_and(|seen| seen.elapsed() < Duration::from_secs(2)))
+            .map(|slot| slot.request.clone()).collect();
+        if let Some((alias, generation)) = &self.quick_request {
+            if let Some(at) = requests.iter().position(|r| &r.host.alias == alias && r.binding_generation == *generation) {
+                requests.swap(0, at);
+            }
+        }
+        requests
     }
 
     fn expire_view_caches(&mut self) {
@@ -114,6 +121,26 @@ struct Slot {
 }
 
 impl Services {
+    pub fn quick_match(&self, host: &HostTarget, expected: u64) -> Result<u64, String> {
+        let mut state = self.shared.lock().expect("service state");
+        if !state.enabled || state.stopping { return Err("read-only-source-disabled".into()); }
+        let pending = state.quick_request.as_ref()
+            .is_some_and(|(alias, generation)| alias == &host.alias && *generation == expected);
+        if let Some(slot) = state.slots.get(&host.alias) {
+            if !same_host(&slot.request.host, host) || slot.request.binding_generation != expected {
+                return Err("window-scope-changed".into());
+            }
+            if slot.request.pin.is_some() { return Err("window-is-pinned".into()); }
+            if pending && slot.updated.is_none() { return Ok(expected); }
+        }
+        let generation = expected.checked_add(1).ok_or("window-scope-changed")?;
+        slot_for(&mut state.slots, host, generation, Instant::now());
+        state.quick_request = Some((host.alias.clone(), generation));
+        drop(state);
+        self.signal();
+        Ok(generation)
+    }
+
     pub fn window_changed(&self, alias: &str, target: Option<&HostTarget>, generation: u64) {
         let mut state = self.shared.lock().expect("service state");
         if !state.enabled || state.stopping { return; }
@@ -698,10 +725,10 @@ fn view(
     let quota_started = Instant::now();
     let quota = collector.latest_account_quota(session);
     let quota_ms = quota_started.elapsed().as_secs_f64() * 1000.0;
-    let mut windows = quota.quota.clone();
+    let mut windows = quota.windows;
     let mut available = false;
     for item in &mut windows {
-        let sampled = item.sampled_at.as_deref().or(quota.quota_sampled_at.as_deref());
+        let sampled = item.sampled_at.as_deref();
         let fresh = item.used_percent.is_some() && quota_sample_current(sampled, item.resets_at, now);
         if !fresh {
             item.pace_delta_percent = None;
@@ -735,9 +762,9 @@ fn view(
             "cacheSavingsUsd": session.activity.totals.cache_savings_usd
         },
         "quota": {
-            "source": "rollout-account-snapshot", "sampledAt": quota.quota_sampled_at,
+            "source": "rollout-account-snapshot", "sampledAt": quota.sampled_at,
             "windows": windows, "sourceStatus": quota_state,
-            "accountScope": session.activity.account_scope, "planType": quota.quota_plan_type, "sampleMillis":quota_ms
+            "accountScope": session.activity.account_scope, "planType": quota.plan_type, "sampleMillis":quota_ms
         },
         "activity": activity, "compactionRecords": session.compaction_records
     })
@@ -792,6 +819,10 @@ fn publish(state: &Mutex<ServiceState>, request: &Request, value: Value) {
         {
             slot.updated = Some(Instant::now());
             slot.view = value;
+            if state.quick_request.as_ref().is_some_and(|(alias, generation)|
+                alias == &request.host.alias && *generation == request.binding_generation) {
+                state.quick_request = None;
+            }
         }
     }
 }
@@ -1351,6 +1382,31 @@ mod tests {
         let pending = service.shared.lock().unwrap().active_requests();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].host.hwnd, replacement.hwnd);
+    }
+
+    #[test]
+    fn quick_match_prioritizes_only_the_current_window_and_rejects_stale_clicks() {
+        let service = Services::new(None, None, crate::runtime_root());
+        let first = target();
+        let second = HostTarget { alias: "B".into(), hwnd: 8, ..first.clone() };
+        assert!(service.quick_match(&second, 7).is_err());
+        service.shared.lock().unwrap().enabled = true;
+        service.window_changed("A", Some(&first), 3);
+        service.window_changed("B", Some(&second), 7);
+        let previous = service.shared.lock().unwrap().slots["B"].request.clone();
+        assert_eq!(service.quick_match(&second, 7), Ok(8));
+        assert_eq!(service.quick_match(&second, 8), Ok(8), "two surfaces share an in-flight request");
+        assert!(service.quick_match(&second, 7).is_err());
+        publish(&service.shared, &previous, json!({"status":"bound","usage":123}));
+        {
+            let state = service.shared.lock().unwrap();
+            assert_eq!(state.active_requests()[0].host.hwnd, second.hwnd);
+            assert!(state.slots["B"].view["usage"].is_null());
+            assert_eq!(state.slots["A"].request.binding_generation, 3);
+            assert!(!state.refresh_requested, "a single window must not request a full rescan");
+        }
+        service.shared.lock().unwrap().slots.get_mut("B").unwrap().request.pin = Some("fixed".into());
+        assert!(service.quick_match(&second, 8).is_err());
     }
 
     #[test]

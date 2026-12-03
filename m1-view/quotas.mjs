@@ -16,16 +16,31 @@ function quotaCycle(window) {
 export function quotaWindow(window, sourceSample, now = Date.now()) {
   const used = window?.usedPercent;
   const remaining = typeof used === 'number' && used >= 0 && used <= 100 ? 100 - used : null;
-  const sampledAt = milliseconds(window?.sampledAt ?? sourceSample);
+  const sampledAt = milliseconds(window?.sampledAt === undefined ? sourceSample : window.sampledAt);
   const resetsAt = milliseconds(window?.resetsAt);
-  const current = sampledAt !== null && sampledAt <= now && now - sampledAt <= STALE_AFTER_MS && resetsAt !== null && resetsAt > now;
+  const samePeriod = sampledAt !== null && sampledAt <= now && resetsAt !== null && resetsAt > now;
+  const current = samePeriod && now - sampledAt <= STALE_AFTER_MS;
   const state = remaining === null ? 'missing' : current ? 'current' : 'stale';
   return {
-    ...window, cycle: quotaCycle(window), state, sampledAt, resetsAt, remaining,
+    ...window, cycle: quotaCycle(window), state, sampledAt, resetsAt, remaining, samePeriod,
     paceDeltaPercent: state === 'current' && remaining > 0 ? window.paceDeltaPercent : null,
     estimatedExhaustionAt: state === 'current' && remaining > 0 ? milliseconds(window.estimatedExhaustionAt) : null,
     projectedRemainingTokens: state === 'current' && remaining > 0 ? window.projectedRemainingTokens : null,
   };
+}
+
+const historyWords = {
+  'zh-CN': ['上次剩余', '上次采样', '时间未记录'],
+  'zh-TW': ['上次剩餘', '上次取樣', '時間未記錄'],
+  en: ['Last remaining', 'Last sampled', 'Time unavailable'],
+};
+
+export function quotaHistory(window, locale) {
+  const [remaining, sampled, missing] = historyWords[locale] ?? historyWords['zh-CN'];
+  const validTime = window.sampledAt !== null && Math.abs(window.sampledAt) <= 8.64e15;
+  const at = validTime ? new Intl.DateTimeFormat(locale, {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'}).format(window.sampledAt) : missing;
+  const stamp = `${sampled} ${at}`;
+  return window.samePeriod ? `${remaining} ${new Intl.NumberFormat(locale, {maximumFractionDigits:1}).format(window.remaining)}% · ${stamp}` : stamp;
 }
 
 export function quotaWindows(quota, period, now = Date.now()) {

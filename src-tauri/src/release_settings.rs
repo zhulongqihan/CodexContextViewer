@@ -141,7 +141,8 @@ fn threshold<'a>(verified: &'a Value, preference: &Value, now: u64) -> Option<Qu
     let mut pools = BTreeMap::new();
     for window in verified["windows"].as_array()?.iter().filter(|window| window["cycle"] == period) {
         let reset = window["resetsAt"].as_u64();
-        if !quota_sample_current(window["sampledAt"].as_str().or(verified["sampledAt"].as_str()), reset, now) {
+        let sampled_at = window.get("sampledAt").unwrap_or(&verified["sampledAt"]).as_str();
+        if !quota_sample_current(sampled_at, reset, now) {
             continue;
         }
         let Some(used) = window["usedPercent"].as_f64().filter(|value| (0.0..=100.0).contains(value)) else { continue; };
@@ -538,6 +539,9 @@ mod tests {
         assert_eq!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now), Some(QuotaReminder {pool:None, remaining:15.0, reset}));
         assert!(threshold(&json!({"sourceStatus":"observed","windows":[window.clone()]}), &pref, now + 960).is_none());
         let mut expired = window.clone();
+        let mut undated = window.clone();
+        undated["sampledAt"] = Value::Null;
+        assert!(threshold(&json!({"sourceStatus":"observed","sampledAt":sampled,"windows":[undated]}), &pref, now).is_none());
         expired["resetsAt"] = json!(now);
         assert!(threshold(&json!({"sourceStatus":"observed","windows":[expired]}), &pref, now).is_none());
         assert!(threshold(&json!({"sourceStatus":"stale","windows":[window.clone()]}), &pref, now).is_none());

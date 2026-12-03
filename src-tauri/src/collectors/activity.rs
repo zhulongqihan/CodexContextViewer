@@ -385,7 +385,7 @@ pub(super) fn identifier(value: &Value) -> Option<&str> {
     })
 }
 
-fn compare_at(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
+pub(super) fn compare_at(left: Option<&str>, right: Option<&str>) -> std::cmp::Ordering {
     match (left, right) {
         (Some(left), Some(right)) => left[..19]
             .cmp(&right[..19])

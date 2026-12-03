@@ -64,6 +64,13 @@ async function open(surface, width, height, route="context", overrides={}, devic
     window.CCV_PREVIEW = {invoke: async (command, payload) => {
       window.calls.push([command,payload]);
       if (command === "gate_snapshot") return structuredClone(state);
+      if (command === "gate_quick_match") {
+        if (payload.expectedGeneration !== state.identity.bindingGeneration) throw new Error("stale-window");
+        const next = payload.expectedGeneration + 1;
+        state.identity = {status:"unknown",reason:"identity-verification-pending",bindingGeneration:next};
+        if (state.deferQuickReply) await new Promise(resolve => { window.releaseMatchReply = resolve; });
+        return next;
+      }
       if (command === "gate_surface_state") {
         if (payload?.state) window.savedSurface = structuredClone(payload);
         return structuredClone(window.savedSurface);
@@ -104,6 +111,59 @@ async function chooseChat(page) {
 }
 
 try {
+  const unrecognized = {status:"unknown",reason:"no-match",bindingGeneration:11};
+  const quickBar = await open("bar",338,24,"context",{identity:unrecognized});
+  const match = quickBar.locator('button[data-route="context"]');
+  await quickBar.locator('[data-connection="unmatched"]').waitFor();
+  assert.equal(await match.locator('.ccv-rail-reading').innerText(),"快速匹配");
+  assert.match(await match.getAttribute("aria-label"),/当前消息/);
+  await match.focus();
+  await match.press("Enter");
+  await match.press("Space");
+  await called(quickBar,"gate_quick_match");
+  assert.equal(await quickBar.evaluate(()=>window.calls.filter(([key])=>key==='gate_quick_match').length),1);
+  assert.equal(await match.getAttribute('aria-busy'),'true');
+  assert.equal(await quickBar.evaluate(()=>window.calls.some(([key])=>['gate_refresh','gate_navigate','gate_paste_link','gate_pin'].includes(key))),false);
+  await quickBar.evaluate(()=>{window.fixtureState.identity.reason="no-match";});
+  await quickBar.getByRole('button',{name:/选择会话/}).filter({has:quickBar.locator('.ccv-context-symbol')}).click();
+  await called(quickBar,'gate_navigate','choose-chat');
+  await quickBar.evaluate(()=>{window.fixtureState.identity={status:"unknown",reason:"no-match",bindingGeneration:19};});
+  await quickBar.waitForFunction(()=>document.querySelector('[data-route="context"] .ccv-rail-reading').textContent==='快速匹配');
+  await match.click();
+  await quickBar.evaluate(value=>{window.fixtureState.identity={...value,bindingGeneration:20};},fixture.identity);
+  await quickBar.locator('[data-connection="bound"]').waitFor();
+  assert.equal(await match.locator('.ccv-rail-reading').innerText(),'43%');
+  await match.click();
+  await called(quickBar,'gate_navigate','context');
+  await quickBar.evaluate(()=>{
+    window.fixtureState.deferQuickReply=true;
+    window.fixtureState.identity={status:"unknown",reason:"no-match",bindingGeneration:30};
+  });
+  await quickBar.locator('[data-match-action="start"]').click();
+  await quickBar.waitForFunction(()=>typeof window.releaseMatchReply==='function');
+  await quickBar.evaluate(()=>{
+    window.fixtureState.hostGeneration++;
+    window.fixtureState.identity={status:"unknown",reason:"no-match",bindingGeneration:32};
+  });
+  await quickBar.locator('[data-match-action="start"]').waitFor();
+  await quickBar.evaluate(()=>{window.releaseMatchReply(); window.fixtureState.deferQuickReply=false;});
+  await match.click();
+  await quickBar.locator('[data-match-action="choose"]').waitFor();
+  assert.equal(await quickBar.evaluate(()=>window.calls.filter(([key,arg])=>key==='gate_navigate' && arg.route==='choose-chat').length),1);
+  await quickBar.context().close();
+  const quickPanel = await open("panel",484,552,"context",{identity:unrecognized});
+  await quickPanel.getByRole('button',{name:'快速匹配',exact:true}).click();
+  await called(quickPanel,'gate_quick_match');
+  await quickPanel.evaluate(()=>{window.fixtureState.identity.reason="no-match";});
+  await quickPanel.waitForFunction(()=>!document.querySelector('[data-action="quick-match"]'));
+  assert.equal(await quickPanel.evaluate(()=>document.activeElement?.dataset.action),'recover-choose');
+  await quickPanel.keyboard.press('Enter');
+  assert.equal(await quickPanel.locator('#m2-chat-search').evaluate(el=>document.activeElement===el),true);
+  await quickPanel.locator('[data-action="show-link"]').click();
+  assert.equal(await quickPanel.locator('#m2-deep-link').evaluate(el=>document.activeElement===el),true);
+  assert.equal(await quickPanel.evaluate(()=>window.calls.some(([key])=>key==='gate_paste_link')),false);
+  await quickPanel.context().close();
+  pass("quick-match","顶栏按当前窗口核对一次，未确认可就地选会话，切换窗口与识别成功后恢复对应入口");
   const bar = await open("bar",338,24);
   const quota = bar.locator('button[data-route="quota"]');
   await quota.click();
@@ -360,6 +420,7 @@ try {
   await quotaPanel.locator('[data-period="short"]').click();
   await quotaPanel.locator('[data-key="quota-short"] .m2-state.stale').waitFor();
   assert.equal(await quotaPanel.locator('.m2-quota-window progress').count(),0);
+  assert.equal(await quotaPanel.locator('.m2-state.stale').innerText(),'待更新');
   assert.match(await quotaPanel.locator('.m2-quota-window').innerText(),/上次采样/);
   await quotaPanel.evaluate(() => { window.fixtureState.identity.quota.windows[0].resetsAt = Date.now() + 3_600_000; window.fixtureState.identity.quota.windows[0].usedPercent = 36; });
   await quotaPanel.locator('[data-period="both"]').click();

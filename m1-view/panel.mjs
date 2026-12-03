@@ -1,7 +1,7 @@
 import { createReleaseSettings } from './m4-settings.mjs';
 import { releaseLabel } from './m4-labels.mjs';
-import { connectionStatus } from './connection.mjs';
-import { quotaWindows } from './quotas.mjs';
+import { connectionStatus, createQuickMatch, matchLabel } from './connection.mjs';
+import { quotaHistory, quotaWindows } from './quotas.mjs';
 import { patchChildren, rememberSurfaceView } from './live-dom.mjs';
 import { compactTokens, precisionReading, usdReading } from './readings.mjs';
 
@@ -65,7 +65,7 @@ const copy = {
   autoHelp: ['自动显示余量最少的已知窗口。同余量时优先选择较早重置的窗口。', '自動顯示餘量最少的已知窗口。餘量相同時優先選較早重設者。', 'Auto shows the known window with the least remaining quota. Earlier reset breaks ties.'],
   quotaHelp: ['额度是带时间戳的本地快照。刷新仅重读本地记录。', '額度是帶時間戳記的本機快照。重新整理只重讀本機記錄。', 'Quota is a timestamped local snapshot. Refresh reads local records.'],
   quotaMissing: ['这档周期暂无可核对的快照。', '此週期尚無可核對的快照。', 'No verified snapshot for this window.'],
-  exhausted: ['已耗尽', '已用盡', 'Exhausted'], stale: ['已过期', '已過期', 'Expired'],
+  exhausted: ['已耗尽', '已用盡', 'Exhausted'], stale: ['待更新', '待更新', 'Awaiting update'],
   quotaDenied: ['当前账号无权限', '目前帳號無權限', 'Account access unavailable'],
   quotaRestart: ['待重启', '待重新啟動', 'Restart pending'], quotaOk: ['有快照', '有快照', 'Snapshot'],
   reset: ['重置', '重設', 'Reset'],
@@ -293,6 +293,7 @@ export function createPanel(root, api) {
   const ledgerReady = () => ready() || Array.isArray(snapshot.ledger?.requests);
   const realQuota = () => ready() ? host().quota ?? {} : {};
   const connection = () => connectionStatus(snapshot, locale());
+  const matching = createQuickMatch(api.invoke, () => paint());
   const title = name => escape(t(name));
   const selectOptions = (choices, selected) => choices.map(([value, label]) => `<option value="${escape(value)}"${selected === value ? ' selected' : ''}>${escape(label)}</option>`).join('');
   const choiceKeys = choices => choices.map(key => [key, t(key)]);
@@ -300,8 +301,15 @@ export function createPanel(root, api) {
   const nav = (key, name = key) => `<button type="button" class="m2-secondary" data-route="${name}" data-focus="route-${name}">${icon(key)}<span>${title(key)}</span></button>`;
   const metric = (name, value, details = '', emphasis = false) => `<div class="m2-metric${emphasis ? ' is-primary' : ''}"><dt>${title(name)}</dt><dd>${escape(value)}</dd>${details ? `<small>${escape(details)}</small>` : ''}</div>`;
   const detail = (name, value) => `<div class="m2-detail"><dt>${title(name)}</dt><dd>${escape(value ?? t('unknown'))}</dd></div>`;
-  const recoveryButton = (state, name) => state.action && state.actionLabel
-    ? `<button type="button" class="m2-link" data-action="recover-${escape(state.action)}" data-focus="${name}">${escape(state.actionLabel)}</button>` : '';
+  function recoveryButton(state, name) {
+    const phase = matching.phase(snapshot,state.key);
+    if (phase) {
+      const probe = phase === 'choose' ? '' : `<button type="button" class="m2-link" data-action="quick-match" data-focus="quick-match" ${phase === 'busy' ? 'aria-busy="true" aria-disabled="true"' : ''}>${escape(matchLabel(phase,locale()))}</button>`;
+      return `${probe} <button type="button" class="m2-link" data-action="recover-choose" data-focus="${name}">${escape(matchLabel('choose',locale()))}</button>`;
+    }
+    return state.action && state.actionLabel
+      ? `<button type="button" class="m2-link" data-action="recover-${escape(state.action)}" data-focus="${name}">${escape(state.actionLabel)}</button>` : '';
+  }
   const unknown = () => {
     const state = connection();
     return `<div class="m2-empty" data-key="connection-empty"><strong role="status">${pending === 'pin' ? title('pinning') : escape(state.label)}</strong>${recoveryButton(state, 'recovery')}</div>`;
@@ -440,7 +448,7 @@ export function createPanel(root, api) {
     const speed = activity().speed;
     const reported = speed?.basis === 'reported-rate';
     const quotaLine = quota?.state === 'stale' ? t('stale') : quota?.state === 'current' ? pct(quota.remaining) : '—';
-    const quotaNote = quota?.state === 'stale' ? `${t('sampledLast')} ${date(quota.sampledAt)}` : quota ? t(quota.cycle) : t('notReported');
+    const quotaNote = quota?.state === 'stale' ? quotaHistory(quota, locale()) : quota ? t(quota.cycle) : t('notReported');
     const sessionCost = recent.estimatedUsd ?? activity().totals?.estimatedUsd;
     const remainderLabel = value => t('contextLeft').replace('{value}',value);
     return `<section class="m2-section m2-session" data-key="chat-session"><div class="m2-section-heading"><h2>${title('context')}</h2></div>
@@ -671,7 +679,8 @@ export function createPanel(root, api) {
     const expiry = route === 'context' || route === 'quota'
       ? quotaWindows(realQuota(), selectedPeriod()).map(window => window.state).join(',')
       : '';
-    const signature = JSON.stringify([route, locale(), pref(), identity.status, identity.reason, identity.pinTarget, connection().key, viewData,
+    const state = connection();
+    const signature = JSON.stringify([route, locale(), pref(), identity.status, identity.reason, identity.pinTarget, state.key, matching.phase(snapshot,state.key), viewData,
       snapshot.workbenchEnabled, snapshot.summaryPinned, snapshot.summaryPinned ? [identity.usage, identity.activity?.inflight?.length, identity.activity?.requestCount] : null,
       snapshot.scope?.bound, snapshot.viewerVersion, snapshot.releaseReminder, snapshot.companionNeedsSpace, page, filters, usageView, costMode, cliInfo,
       settingsReturn, Boolean(paidDraft), pending, feedback, error, moreOpen, pickerOpen, query, results, selectedChat?.id, searching, searchError, pinMessage,
@@ -690,7 +699,13 @@ export function createPanel(root, api) {
       ${companionBlocked || snapshot.companionNeedsSpace ? `<div class="m2-feedback" data-key="companion-feedback" role="status"><span>${title('openFullFallback')}</span>${dockButton('workspaceHome','workspace')}</div>` : ''}
       ${feedback || pending === 'refresh' ? `<div class="m2-feedback ${error ? 'is-error' : ''}" data-key="feedback" role="status">${title(feedback || 'refreshing')}<button type="button" data-action="dismiss-feedback" data-focus="dismiss-feedback" aria-label="${title('close')}">${icon('close')}</button></div>` : ''}
       ${pinMessage ? `<p class="m2-caption m2-pin-result" data-key="pin-result" role="status">${escape(pinMessage)}</p>` : ''}`;
+    const focused = root.ownerDocument.activeElement;
+    const focusedMatch = focused?.dataset.action === 'quick-match' && root.contains(focused);
     patchChildren(root, template.content);
+    if (focusedMatch && !focused.isConnected) {
+      const next = root.querySelector('[data-action="recover-choose"]') ?? root.querySelector('#panel-title');
+      next?.focus({preventScroll:true});
+    }
     const body = root.querySelector('.m2-panel-scroll');
     if (route === 'settings') {
       const mount = root.querySelector('[data-release-settings]');
@@ -944,6 +959,7 @@ export function createPanel(root, api) {
     const dock = button.dataset.dock ?? (command === 'summary-off' ? 'toggle-summary' : null);
     if (dock) { await dockPanel(dock,button.dataset.focus === 'workspace'); return; }
     if (command === 'toggle-more') { moreOpen = !moreOpen; paint(true); return; }
+    if (command === 'quick-match') { await matching.start(snapshot,connection().key); return; }
     if (command === 'picker-open' || command === 'recover-choose') { openPicker(); return; }
     if (command === 'picker-close') { pickerOpen = false; paint(true); root.querySelector('[data-action="toggle-more"]')?.focus(); return; }
     if (command === 'search-older') { await searchChats(results?.hasMore === true && !searchError); return; }
@@ -1038,7 +1054,7 @@ export function createPanel(root, api) {
       memory?.flush();
     },
     focus() {
-      root.querySelector('#panel-title')?.focus({ preventScroll: true });
+      root.querySelector(pickerOpen ? '#m2-chat-search' : '#panel-title')?.focus({ preventScroll: true });
       Promise.resolve(api.action('panel-focused')).catch(() => {});
     },
     closeTransient() {

@@ -47,6 +47,9 @@
 .ccv-rail-reading { color: var(--surface-ink); font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .ccv-rail-button[data-level="unknown"] .ccv-rail-reading,
 .ccv-rail-button[data-level="historical"] .ccv-rail-reading { color: var(--surface-muted); }
+.ccv-rail-button[data-match-action="start"] .ccv-rail-reading,
+.ccv-rail-button[data-match-action="choose"] .ccv-rail-reading { color: var(--surface-focus); }
+.ccv-rail-button[data-match-action="busy"] { cursor: progress; }
 .ccv-rail-button svg { width: 14px; height: 14px; flex: 0 0 14px; }
 .ccv-rail-button .ccv-small-ring { width: 12px; height: 12px; flex-basis: 12px; }
 .ccv-context-symbol { position: relative; display: inline-flex; flex: 0 0 12px; align-items: center; }

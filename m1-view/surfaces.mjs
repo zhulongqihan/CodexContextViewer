@@ -1,5 +1,5 @@
-import { connectionStatus } from './connection.mjs';
-import { quotaWindows } from './quotas.mjs';
+import { connectionStatus, createQuickMatch, matchLabel } from './connection.mjs';
+import { quotaHistory, quotaWindows } from './quotas.mjs';
 import { compactTokens } from './readings.mjs';
 
 const labels = {
@@ -9,7 +9,7 @@ const labels = {
     cli: "命令行", settings: "设置", more: "更多", shortcuts: "快捷入口", orb: "悬浮圆球", orbit: "六项快捷入口",
     expand: "展开快捷入口", collapse: "收起快捷入口", dragHint: "拖动移动，右键管理", close: "关闭",
     restoreOrb: "显示悬浮圆球", hideOrb: "隐藏悬浮圆球", exit: "退出 Viewer", history: "详情与历史", cache: "缓存命中",
-    unknown: "暂无数据", remaining: "剩余", occupied: "占用", past: "已过期", weekly: "周", short: "短周期", requestUnit: "次", firstToken: "首字", following: "自动跟随中", pinned: "已固定",
+    unknown: "暂无数据", remaining: "剩余", occupied: "占用", past: "待更新", weekly: "周", short: "短周期", requestUnit: "次", firstToken: "首字", following: "自动跟随中", pinned: "已固定",
     quotaName:"额度", quotaLeft:"额度余", weekLeft:"周余", shortLeft:"短余", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢复自动跟随", sampled:"上次采样", notRecorded:"未记录", sessionTotal:"本会话累计", openFailed:"未打开", actionFailed:"未打开，请切回 Codex 重试", drag:"拖动圆球", orbShortQueued:"排队", orbShortWaiting:"等首字", orbShortRunning:"运行中", orbShortStreaming:"生成中",
   },
   "zh-TW": {
@@ -18,7 +18,7 @@ const labels = {
     cli: "命令列", settings: "設定", more: "更多", shortcuts: "快速入口", orb: "懸浮圓球", orbit: "六項快速入口",
     expand: "展開快速入口", collapse: "收合快速入口", dragHint: "拖曳移動，按右鍵管理", close: "關閉",
     restoreOrb: "顯示懸浮圓球", hideOrb: "隱藏懸浮圓球", exit: "結束 Viewer", history: "詳細資料與歷史", cache: "快取命中",
-    unknown: "暫無資料", remaining: "剩餘", occupied: "佔用", past: "已過期", weekly: "週", short: "短週期", requestUnit: "次", firstToken: "首字", following: "自動跟隨中", pinned: "已固定",
+    unknown: "暫無資料", remaining: "剩餘", occupied: "佔用", past: "待更新", weekly: "週", short: "短週期", requestUnit: "次", firstToken: "首字", following: "自動跟隨中", pinned: "已固定",
     quotaName:"額度", quotaLeft:"額度餘", weekLeft:"週餘", shortLeft:"短餘", contextUsed:"上下文", unpin:"固定·解除", unpinHint:"解除固定，恢復自動跟隨", sampled:"上次採樣", notRecorded:"未記錄", sessionTotal:"本對話累計", openFailed:"未開啟", actionFailed:"未開啟，請切回 Codex 再試", drag:"拖曳圓球", orbShortQueued:"排隊", orbShortWaiting:"等首字", orbShortRunning:"執行中", orbShortStreaming:"生成中",
   },
   en: {
@@ -27,7 +27,7 @@ const labels = {
     cli: "Command line", settings: "Settings", more: "More", shortcuts: "Quick actions", orb: "Floating ring", orbit: "Six quick actions",
     expand: "Show shortcuts", collapse: "Close shortcuts", dragHint: "Drag to move, right-click to manage", close: "Close",
     restoreOrb: "Show floating ring", hideOrb: "Hide floating ring", exit: "Exit Viewer", history: "Details and history", cache: "Cache hits",
-    unknown: "No data yet", remaining: "remaining", occupied: "used", past: "Expired", weekly: "Weekly", short: "Short", requestUnit: "requests", firstToken: "first token", following: "Following automatically", pinned: "Pinned",
+    unknown: "No data yet", remaining: "remaining", occupied: "used", past: "Pending", weekly: "Weekly", short: "Short", requestUnit: "requests", firstToken: "first token", following: "Following automatically", pinned: "Pinned",
     quotaName:"Quota", quotaLeft:"Quota left", weekLeft:"Week left", shortLeft:"Short left", contextUsed:"Ctx used", unpin:"Unpin", unpinHint:"Unpin and follow active chat", sampled:"Last sampled", notRecorded:"Not recorded", sessionTotal:"Session total", openFailed:"Try again", actionFailed:"Could not open. Return to Codex and try again.", drag:"Move floating ring", orbShortQueued:"Queue", orbShortWaiting:"Wait", orbShortRunning:"Run", orbShortStreaming:"Live",
   },
 };
@@ -125,7 +125,7 @@ export function readingModel(snapshot, prefs = {}) {
     const sampled = `${word(locale, 'sampled')} ${sampleText(window.sampledAt,locale)}`;
     model.quota = window.state === 'current'
       ? { label:model.quota.label, compactLabel:label, value, fraction: window.remaining / 100, level: level(100-window.remaining), detail: `${label} ${value} · ${sampled}` }
-      : { label:model.quota.label, compactLabel:word(locale,'quotaName'), value:word(locale,'past'), fraction:null, level:'historical', detail:`${label} · ${word(locale,'past')} · ${sampled}` };
+      : { label:model.quota.label, compactLabel:word(locale,'quotaName'), value:word(locale,'past'), fraction:null, level:'historical', detail:`${label} · ${word(locale,'past')} · ${quotaHistory(window, locale)}` };
   }
   if (isNumber(usage?.totalTokens)) {
     model.tokens = { value: compactTokens(usage.totalTokens), level: "good", detail: `${word(locale,"sessionTotal")} ${whole.format(usage.totalTokens)} Token` };
@@ -207,6 +207,8 @@ export function createBar(root, api) {
   root.setAttribute("role", "toolbar");
   let currentMode;
   let controls = [];
+  let latest;
+  const matching = createQuickMatch(api.invoke, () => update(latest));
   const unpin = actionButton(document,'ccv-rail-button ccv-rail-unpin',icon("unpin"));
   unpin.hidden = true;
   unpin.addEventListener('click',async () => {
@@ -215,6 +217,7 @@ export function createBar(root, api) {
   });
 
   function update(snapshot) {
+    latest = snapshot;
     const prefs = localPrefs(api);
     const mode = snapshot?.barMode || prefs.barMode || "complete";
     if (currentMode !== mode) {
@@ -228,7 +231,16 @@ export function createBar(root, api) {
         const button = actionButton(document, `ccv-rail-button${metric ? " ccv-rail-metric" : ""}`,
           visual + (metric ? '<span class="ccv-rail-label"></span><span class="ccv-rail-reading"></span>' : ""));
         button.dataset.route = route;
-        button.addEventListener("click", () => run(() => api.navigate(route)));
+        button.addEventListener("click", () => {
+          if (route === 'context') {
+            const state = connectionStatus(latest);
+            const phase = matching.phase(latest,state.key);
+            if (phase === 'busy') return;
+            if (phase === 'start') { void matching.start(latest,state.key); return; }
+            if (phase === 'choose') { run(() => api.navigate('choose-chat')); return; }
+          }
+          run(() => api.navigate(route));
+        });
         if (metric) button.addEventListener("contextmenu", event => event.preventDefault());
         return { route, button, label:button.querySelector('.ccv-rail-label'), value: button.querySelector(".ccv-rail-reading") };
       });
@@ -240,6 +252,7 @@ export function createBar(root, api) {
     root.setAttribute("aria-label", word(prefs.locale, "shortcuts"));
     const readings = readingModel(snapshot, prefs);
     const connection = connectionStatus(snapshot,prefs.locale);
+    const phase = matching.phase(snapshot,connection.key);
     root.dataset.connection = connection.key;
     unpin.hidden = connection.key !== 'pinned' || !controls.some(item => item.route === 'context');
     describe(unpin,`${word(prefs.locale,'pinned')} · ${word(prefs.locale,'unpinHint')}`);
@@ -250,13 +263,26 @@ export function createBar(root, api) {
       if (route === "context") button.dataset.binding = binding ?? "unknown";
       const title = word(prefs.locale, route);
       describe(button, bindingMode ? `${title} · ${word(prefs.locale, bindingMode)}` : title, value ? reading : route === 'more' ? {detail:connection.label} : null);
+      if (route === 'context') {
+        if (phase) {
+          button.dataset.matchAction = phase;
+          describe(button,matchLabel(phase,prefs.locale),{detail:connection.label});
+        } else delete button.dataset.matchAction;
+        if (phase === 'busy') {
+          button.setAttribute('aria-busy','true');
+          button.setAttribute('aria-disabled','true');
+        } else {
+          button.removeAttribute('aria-busy');
+          button.removeAttribute('aria-disabled');
+        }
+      }
       if (value) {
         const awaiting = route === 'context' && !['bound','pinned'].includes(connection.key);
         label.hidden = awaiting || !reading.label;
         const narrowLabel = mode === 'compact' || connection.key === 'pinned' || reading.level === 'historical';
         const metricLabel = (narrowLabel ? reading.compactLabel : null) ?? reading.label ?? '';
         text(label,bindingMode === 'pinned' ? word(prefs.locale,'occupied') : metricLabel);
-        text(value,awaiting ? connection.short : reading.value);
+        text(value,awaiting ? matchLabel(phase,prefs.locale) || connection.short : reading.value);
         paintRing(button, reading);
       }
     }

@@ -384,7 +384,7 @@ thread_local! { static EVENTS: RefCell<Events> = RefCell::new(Events::default())
 fn identity_change_event(kind: u32, object: i32) -> bool {
     // Moving the viewport or the caret alone is not a navigation signal.
     // The visible window keeps its normal two-sample identity probes.
-    object != OBJID_CARET && matches!(kind, EVENT_OBJECT_FOCUS | EVENT_OBJECT_NAMECHANGE)
+    object != OBJID_CARET && matches!(kind, EVENT_OBJECT_FOCUS | EVENT_OBJECT_NAMECHANGE | EVENT_OBJECT_SELECTION)
 }
 
 #[cfg(test)]
@@ -395,6 +395,8 @@ fn scrolling_and_caret_events_do_not_clear_the_chat_on_each_frame() {
     assert!(!identity_change_event(EVENT_OBJECT_NAMECHANGE, OBJID_CARET));
     assert!(identity_change_event(EVENT_OBJECT_FOCUS, OBJID_CLIENT));
     assert!(identity_change_event(EVENT_OBJECT_NAMECHANGE, OBJID_WINDOW));
+    assert!(identity_change_event(EVENT_OBJECT_SELECTION, OBJID_CLIENT), "sidebar navigation can reuse keyboard focus");
+    assert!(!identity_change_event(EVENT_OBJECT_TEXTSELECTIONCHANGED, OBJID_CLIENT));
 }
 
 unsafe extern "system" fn win_event(_: HWINEVENTHOOK, kind: u32, window: HWND, object: i32,
@@ -444,6 +446,7 @@ impl Watcher {
                 (EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE),
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_OBJECT_FOCUS, EVENT_OBJECT_FOCUS),
+                (EVENT_OBJECT_SELECTION, EVENT_OBJECT_SELECTION),
                 (EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE),
             ];
             if daily { ranges.push((EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND)); }

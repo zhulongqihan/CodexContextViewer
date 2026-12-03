@@ -1,4 +1,4 @@
-import {quotaWindow} from './quotas.mjs';
+import {quotaHistory, quotaWindow} from './quotas.mjs';
 import { patchChildren, pollVisibleSurface, surfaceVisible } from './live-dom.mjs';
 
 const MS_DAY = 86_400_000;
@@ -22,7 +22,7 @@ const labels = {
   total:['累计 Token','累計 Token','Total tokens'], input:['输入 Token','輸入 Token','Input tokens'], output:['输出 Token','輸出 Token','Output tokens'], cached:['缓存 Token','快取 Token','Cached tokens'], date:['日期','日期','Date'], useCount:['请求数','請求數','Requests'],
   lastWeek:['近 7 日','近 7 日','Last 7 days'], prevWeek:['此前 7 日','此前 7 日','Prior 7 days'], tools:['常用工具','常用工具','Top tools'], commands:['常用命令','常用命令','Top commands'], skills:['常用技能','常用技能','Top skills'], archive:['会话档案','對話檔案','Chat archive'], project:['项目','專案','Project'], open:['打开','開啟','Open'], recent:['最近活跃','最近活躍','Most recent'], cost:['API 参考费用','API 參考費用','API reference cost'],
   account:['账号','帳號','Account'], pool:['共享池','共用池','Pool'], quotaRemain:['剩余额度','剩餘額度','Quota remaining'], resetAt:['重置时间','重設時間','Reset time'], quotaBasis:['账号和共享池来自本机日志的可核对归属。','帳號和共用池來自本機日誌可核對的歸屬。','Accounts and pools are based on verifiable local rollout metadata.'],
-  quotaShort:['短周期','短週期','Short window'], quotaWeek:['周额度','週額度','Weekly'], quotaPeriod:['周期','週期','Window'], quotaStale:['已过期','已過期','Expired'], quotaSample:['上次采样','上次取樣','Last sample'], quotaNoSample:['没有记录采样时间','未記錄取樣時間','Sample time unavailable'], quotaRefresh:['刷新额度','重新整理額度','Refresh quota'],
+  quotaShort:['短周期','短週期','Short window'], quotaWeek:['周额度','週額度','Weekly'], quotaPeriod:['周期','週期','Window'], quotaStale:['待更新','待更新','Awaiting update'], quotaSample:['上次采样','上次取樣','Last sample'], quotaNoSample:['没有记录采样时间','未記錄取樣時間','Sample time unavailable'], quotaRefresh:['刷新额度','重新整理額度','Refresh quota'],
   sub:['订阅详情','訂閱詳情','Subscription'], paid:['自定义实付','自訂實付','Custom amount paid'], method:['获取方式','取得方式','Acquisition'], region:['地区','地區','Region'], currency:['币种','幣別','Currency'], amount:['实付金额','實付金額','Amount paid'], cycle:['周期','週期','Billing cycle'], expiry:['有效期','有效期','Valid through'], note:['备注','備註','Note'],
   direct:['直接订阅','直接訂閱','Direct'], store:['应用商店','應用商店','App store'], organization:['组织提供','組織提供','Organization'], other:['其他','其他','Other'], month:['月付','月付','Monthly'], annual:['年付','年付','Yearly'], once:['一次性','一次性','One-time'],
 };
@@ -335,7 +335,7 @@ export function mountAnalytics(root, options = {}) {
         const until = window.state==='current' && minutes > 0
           ? ` · ${minutes>=60?`${num(Math.floor(minutes/60))} ${t('timeHour')} `:''}${num(minutes%60)} ${t('timeMin')} ${t('untilReset')}` : '';
         return `<div class="m3a-quota-reading" data-quota-state="${window.state}"><span>${cycle}${window.pool?' · '+esc(window.pool):''}</span>
-          <strong>${esc(value)}</strong><span>${esc(until.slice(3))}</span><small title="${esc(time(window.resetsAt))}">${t('quotaSample')} · ${esc(sample)}</small></div>`;
+          <strong>${esc(value)}</strong><span>${esc(until.slice(3))}</span><small title="${esc(time(window.resetsAt))}">${window.state === 'stale' ? esc(quotaHistory(window, locale)) : t('quotaSample')+' · '+esc(sample)}</small></div>`;
       });
       return `<article class="m3a-quota-account" data-key="account-${esc(key||index)}"><header><h3>${esc(nickname)}</h3>
         <span>${esc(account.planType ?? '')}</span>${key ? `<button type="button" data-alias="${esc(key)}">${t('accountAlias')}</button>` : ''}</header>

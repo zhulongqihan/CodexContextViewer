@@ -53,3 +53,54 @@ export function connectionStatus(snapshot, locale = 'zh-CN') {
   const action = words[6];
   return { key, label: words[column], short: words[column + 3], action, actionLabel: actions[action]?.[column] };
 }
+
+const matchStates = new Set(['identifying','unmatched','insufficient','viewport','ambiguous','timeout']);
+const matchWords = {
+  start: ['快速匹配','快速配對','Quick match'],
+  busy: ['匹配中','配對中','Matching'],
+  choose: actions.choose,
+};
+
+export function matchLabel(phase, locale) {
+  return matchWords[phase]?.[locale === 'en' ? 2 : locale === 'zh-TW' ? 1 : 0] ?? '';
+}
+
+// Native matching continues independently. The deadline only offers a manual choice.
+export function createQuickMatch(invoke, repaint) {
+  let request = null;
+  const generationOf = snapshot => snapshot?.identity?.bindingGeneration ?? snapshot?.bindingGeneration;
+  const hostOf = snapshot => snapshot?.hostGeneration ?? snapshot?.generation;
+
+  function phase(snapshot, key) {
+    const generation = generationOf(snapshot);
+    if (!matchStates.has(key) || !Number.isSafeInteger(generation) || generation < 0) {
+      request = null;
+      return null;
+    }
+    if (request && (hostOf(snapshot) !== request.host || generation > (request.target ?? request.expected + 1))) request = null;
+    if (!request) return 'start';
+    if (generation === request.target && key !== 'identifying') request.choose = true;
+    return request.choose || performance.now() >= request.deadline ? 'choose' : 'busy';
+  }
+
+  async function start(snapshot, key) {
+    if (phase(snapshot, key) !== 'start') return;
+    const expected = generationOf(snapshot);
+    const current = {host:hostOf(snapshot), expected, target:null, deadline:performance.now() + 3000, choose:false};
+    request = current;
+    repaint();
+    try {
+      const target = await invoke('gate_quick_match', {expectedGeneration:expected});
+      if (request !== current) return;
+      if (Number.isSafeInteger(target) && target >= expected) current.target = target;
+      else current.choose = true;
+    } catch {
+      if (request !== current) return;
+      current.target = expected;
+      current.choose = true;
+    }
+    repaint();
+  }
+
+  return {phase, start};
+}

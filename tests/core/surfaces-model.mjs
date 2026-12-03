@@ -33,9 +33,18 @@ assert.equal(translated.requests.value, "4");
 assert.equal(readingModel({ identity: { ...identity, status: "unknown" } }, {}).context.value, "—");
 const stale = readingModel({ identity: { ...identity, quota: { ...quota, windows: [expired] } } }, {}).quota;
 assert.equal(stale.level, "historical");
-assert.equal(stale.value, "已过期");
+assert.equal(stale.value, "待更新");
+assert.equal(stale.fraction, null);
 assert.match(stale.detail, /采样/);
 assert.doesNotMatch(stale.detail, /20%/);
+const pastShort = {...short, sampledAt: now - 16 * 60_000};
+assert.equal(readingModel({identity:{...identity, quota:{sampledAt:now, windows:[{...short, sampledAt:null}]}}},{}).quota.level, 'historical');
+for (const [locale, status, previous] of [["zh-CN","待更新","上次剩余"],["zh-TW","待更新","上次剩餘"],["en","Pending","Last remaining"]]) {
+  const reading = readingModel({identity:{...identity, quota:{windows:[pastShort]}}},{locale}).quota;
+  assert.equal(reading.value, status);
+  assert.equal(reading.fraction, null);
+  assert.ok(reading.detail.includes(previous) && reading.detail.includes('20%'));
+}
 
 for (const [reason, key, action] of [
   ["no-confirmed-codex-window","waiting",null], ["rollout-source-unavailable","unavailable","retry"],

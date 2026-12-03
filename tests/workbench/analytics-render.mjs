@@ -167,7 +167,8 @@ try {
   await page.evaluate(()=>showRoute('quota'));
   assert.match(await page.locator('.m3a-quota-grid').innerText(),/64%/);
   const expired = page.locator('[data-quota-state="stale"]');
-  assert.match(await expired.innerText(),/已过期/);
+  assert.match(await expired.innerText(),/待更新/);
+  assert.match(await expired.innerText(),/上次采样/);
   assert.doesNotMatch(await expired.innerText(),/2%/);
   await page.locator('[data-alias="acct-1"]').click();
   await page.locator('[name="nickname"]').fill('工作账号');

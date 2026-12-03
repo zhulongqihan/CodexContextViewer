@@ -363,17 +363,35 @@ fn m2_quota_uses_actual_windows_and_withdraws_on_reset() {
     assert_eq!(
         collector
             .latest_account_quota(collector.session(A).unwrap())
-            .quota[0]
+            .windows[0]
             .used_percent,
         Some(4.0)
     );
     assert_eq!(
         collector
             .latest_account_quota(collector.session(C).unwrap())
-            .quota[0]
+            .windows[0]
             .used_percent,
         Some(88.0)
     );
+    append(&path, &rate("2026-11-30T14:06:00Z", first_reset + 18000, 72.0, None)
+        .replace("\"codex\"", "\"local-pool\""));
+    wait_until(&mut collector, |reader| reader.session(A).unwrap().quota.len() == 2);
+    let shared = collector.latest_account_quota(collector.session(A).unwrap());
+    let reading = |pool: &str| shared.windows.iter()
+        .find(|row| row.pool.as_deref() == Some(pool)).and_then(|row| row.used_percent);
+    assert_eq!(reading("codex"), Some(4.0), "another pool's update cannot hide a newer same-account Codex reading");
+    assert_eq!(reading("local-pool"), Some(72.0), "retain the current chat's other pools");
+    assert!(collector.latest_account_quota(collector.session(B).unwrap()).windows.iter()
+        .all(|row| row.pool.as_deref() != Some("local-pool")), "do not borrow a different chat's local pools");
+    let late_codex = rate("2026-11-30T14:04:00Z", first_reset + 18000, 12.0, None);
+    let older_codex = rate("2026-11-30T14:03:00Z", first_reset + 18000, 7.0, None);
+    let latest_local = rate("2026-11-30T14:07:00Z", first_reset + 18000, 73.0, None)
+        .replace("\"codex\"", "\"local-pool\"");
+    append(&path, &(late_codex + &older_codex + &latest_local));
+    wait_until(&mut collector, |reader| reader.session(A).unwrap().quota_sampled_at.as_deref() == Some("2026-11-30T14:07:00Z"));
+    assert_eq!(collector.latest_account_quota(collector.session(B).unwrap()).windows[0].used_percent,
+        Some(12.0), "keep the newest sample of each quota pool, even when the file arrives out of order");
     fixture_report(serde_json::json!({
         "source":"viewer-owned-m2-quota-fixture", "actualPeriods":true, "missingWindowUnfilled":true,
         "sameCycleTrend":true, "forecastWithdrawnOnReset":true, "quotaTokensNotInferred":true,
